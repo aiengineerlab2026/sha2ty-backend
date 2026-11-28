@@ -354,13 +354,17 @@ def test_a_draft_saves_without_a_name_and_naming_it_ends_the_draft(env):
     assert row["draft"] is False and row["title"] == "Guest room bed"
 
 
-def test_a_customer_cannot_add_parts_or_variants_the_vendor_does_not_offer(env):
+def test_a_customer_may_add_any_library_part_but_no_unknown_part_or_variant(env):
     fake, client = env
     model = fake.tables["models"][0]
     model["components"] = {**model["components"], "addable": [{"type": "shelf"}]}
     leg = {"id": "a1", "type": "leg", "size": [0.05, 0.4, 0.05], "center": [0, 0.2, 0]}
-    refused = client.post("/api/designs/from-model", json={"model_id": MODEL, "item": {"material_edits": {}, "components": {**model["components"], "added": [leg]}}})
-    assert refused.status_code == 422 and "leg" in refused.json()["detail"]
+    # a library part the vendor did not price: allowed (priced with the order)
+    ok = client.post("/api/designs/from-model", json={"model_id": MODEL, "item": {"material_edits": {}, "components": {**model["components"], "added": [leg]}}})
+    assert ok.status_code == 201
+    odd = {**leg, "id": "a0", "type": "spaceship"}
+    refused = client.post("/api/designs/from-model", json={"model_id": MODEL, "item": {"material_edits": {}, "components": {**model["components"], "added": [odd]}}})
+    assert refused.status_code == 422 and "spaceship" in refused.json()["detail"]
     shelf = {**leg, "id": "a2", "type": "shelf"}
     made = client.post("/api/designs/from-model", json={"model_id": MODEL, "item": {"material_edits": {}, "components": {**model["components"], "added": [shelf]}}})
     assert made.status_code == 201

@@ -17,14 +17,18 @@ COMPONENTS = {
 
 
 def test_only_parts_and_variants_the_vendor_offers_can_be_saved():
-    assert allowed_additions(COMPONENTS) == {"leg": 150.0, "shelf": None}
+    allowed = allowed_additions(COMPONENTS)
+    assert allowed["leg"] == 150.0 and allowed["shelf"] is None  # the vendor's own prices
+    assert {"top_panel", "side_panel", "support", "strip", "custom_piece", "drawer"} <= set(allowed)  # the whole library, priced with the order
     ok = {"components": {"added": [{"type": "leg"}]}, "part_variants": {"chair_back": "straight"}}
     assert shopper_choice_errors(ok, COMPONENTS) == []
-    bad = {"components": {"added": [{"type": "drawer"}]}, "part_variants": {"chair_back": "curved", "legs": "x"}}
+    # any part of the library may be added (the vendor prices what it did not with the order); an unknown type may not
+    assert shopper_choice_errors({"components": {"added": [{"type": "drawer"}, {"type": "top_panel"}]}}, COMPONENTS) == []
+    bad = {"components": {"added": [{"type": "spaceship"}]}, "part_variants": {"chair_back": "curved", "legs": "x"}}
     errors = shopper_choice_errors(bad, COMPONENTS)
-    assert len(errors) == 3 and "drawer" in errors[0]
-    # A vendor that enabled nothing: no added parts at all.
-    assert shopper_choice_errors({"components": {"added": [{"type": "leg"}]}}, {"components": []})
+    assert len(errors) == 3 and "spaceship" in errors[0]
+    # A vendor that configured nothing: the library is still there for its customers.
+    assert shopper_choice_errors({"components": {"added": [{"type": "leg"}]}}, {"components": []}) == []
 
 
 def test_price_guide_needs_enough_bids_and_scales_to_the_size_asked():
