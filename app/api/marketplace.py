@@ -71,6 +71,77 @@ class Check(BaseModel):
     params: dict[str, float | str] = Field(default_factory=dict, max_length=10)
 
 
+Pt2 = tuple[float, float]
+
+
+class WorkDim(BaseModel):
+    """One dimension of a work-order view (frontend captureViews DrawnDim): the measured edge's ends on the picture
+    (px), its outward normal, its true value and how it is laid out. Drawn by the PDF as vectors."""
+
+    id: str = Field(max_length=200)
+    ref: str | None = Field(default=None, max_length=20)
+    label: Literal["width", "height", "depth", "length", "thickness", "diameter", "cross", "seat_height", "compartment_width", "compartment_height", "clear_depth"]
+    value: float = Field(ge=0, le=100_000)
+    unit: Literal["cm", "mm"] = "cm"
+    a: Pt2
+    b: Pt2
+    n: Pt2
+    priority: Literal[1, 2, 3] = 2
+    chain: Literal["x:bottom", "x:top", "y:left", "y:right", "z:side", "inside"] = "inside"
+    rank: int = Field(default=0, ge=0, le=20)
+    placement: Literal["outside", "inside"] = "outside"
+    visible: bool = True
+
+
+class WorkView(BaseModel):
+    key: Literal["closed", "open", "interior", "main", "front", "side", "top"]
+    url: str = Field(max_length=1000)
+    width: int = Field(ge=16, le=8000)
+    height: int = Field(ge=16, le=8000)
+    camera: Literal["ortho", "perspective"]
+    title: dict[str, str]
+    technical: dict[str, str] | None = None
+    dims: list[WorkDim] = Field(default_factory=list, max_length=200)
+    # where hardware shows (px boxes): no label may cover a handle or a lock
+    blocks: list[tuple[float, float, float, float]] = Field(default_factory=list, max_length=200)
+
+
+class WorkRow(BaseModel):
+    """One component-schedule row (frontend lib/designs/workOrder.ts ScheduleRow): sizes by what the part is."""
+
+    ref: str = Field(max_length=20)
+    ids: list[str] = Field(max_length=500)
+    name: str = Field(max_length=200)
+    name_ar: str = Field(default="", max_length=200)
+    names: list[str] = Field(default_factory=list, max_length=500)
+    names_ar: list[str] = Field(default_factory=list, max_length=500)
+    kind: Literal["board", "leg", "glass", "upholstery", "hardware", "decorative", "assembly"]
+    added: bool = False
+    quantity: int = Field(ge=1, le=10_000)
+    dims: dict[str, float] = Field(max_length=8)
+    verify: bool = False
+    envelope: bool = False
+    group: str = Field(default="structure", max_length=20)
+
+
+class WorkSpec(BaseModel):
+    """A construction fact the design states (frontend workOrder.constructionSpecs); value None: to be specified."""
+
+    key: Literal["hinged_doors", "sliding_doors", "hinge_side", "drawers", "drawer_box", "handles", "locks", "plinth", "back_panel", "shelves", "compartment",
+                 "open_clearance", "drawer_clearance", "runners", "edge_banding", "hinge_count"]
+    value: float | str | None = None
+    ref: str | None = Field(default=None, max_length=200)
+    extra: float | None = None
+
+
+class WorkOrder(BaseModel):
+    complexity: Literal["simple", "medium", "complex"]
+    specs: list[WorkSpec] = Field(default_factory=list, max_length=200)
+    views: list[WorkView] = Field(min_length=1, max_length=4)
+    appearance_url: str | None = Field(default=None, max_length=1000)
+    schedule: list[WorkRow] = Field(default_factory=list, max_length=500)
+
+
 class DesignViews(BaseModel):
     """The two rendered pictures of the saved model (platform storage) and the measurements drawn on them."""
 
@@ -96,6 +167,8 @@ class DesignViews(BaseModel):
     overall: dict[str, float] | None = None
     opened: int = Field(default=0, ge=0, le=1000)  # movable parts opened in the second picture
     parts: list[ViewPart] = Field(default_factory=list, max_length=1000)
+    # 11+: the one-page carpenter work order's drawings (clean views, dimensions as data) and its schedule.
+    work_order: WorkOrder | None = None
 
 
 class RequestBody(BaseModel):
@@ -267,7 +340,8 @@ async def request_implementation(design_id: UUID, body: RequestBody, request: Re
 
 
 def check_views(views: DesignViews) -> None:
-    if not all(u.startswith(file_prefixes(get_settings())) and ".." not in u and len(u) <= 1000 for u in (views.closed_url, views.open_url, *views.detail_urls, *([u for u in (views.pictures_url, views.ortho_url) if u]))):
+    work = [v.url for v in views.work_order.views] + ([views.work_order.appearance_url] if views.work_order.appearance_url else []) if views.work_order else []
+    if not all(u.startswith(file_prefixes(get_settings())) and ".." not in u and len(u) <= 1000 for u in (views.closed_url, views.open_url, *views.detail_urls, *work, *([u for u in (views.pictures_url, views.ortho_url) if u]))):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The model views must be uploaded to Sha2ty first.")
 
 

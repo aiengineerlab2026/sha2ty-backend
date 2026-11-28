@@ -7,9 +7,14 @@ from __future__ import annotations
 from typing import Any
 
 
+LIBRARY = ("shelf", "top_panel", "bottom_panel", "side_panel", "divider", "drawer", "door", "rod", "back", "handle", "support", "strip", "custom_piece", "leg")
+
+
 def allowed_additions(components: dict[str, Any] | None) -> dict[str, float | None]:
     """Part type → price difference (EGP, None when not priced) of every part the vendor lets customers add."""
-    out: dict[str, float | None] = {}
+    # Every part in the editor's library (frontend lib/vendor/parts3d.ts REGISTRY) may be added by a customer; the
+    # vendor's own list sets prices (a part it did not price is priced with the order).
+    out: dict[str, float | None] = {t: None for t in LIBRARY}
     for entry in (components or {}).get("addable") or []:
         if isinstance(entry, dict) and isinstance(entry.get("type"), str):
             delta = entry.get("price_delta")
