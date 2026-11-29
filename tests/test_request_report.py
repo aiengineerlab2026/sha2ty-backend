@@ -67,9 +67,12 @@ def test_exactly_one_a4_landscape_page(name, lang):
     assert len(pages(pdf)) == 1
     assert b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
     assert report["pages"] == 1 and "1 / 1" in " ".join(report["texts"])
-    for key in ("header", "aside", "schedule", "notes", "footer"):  # every region on the page, inside its margins
+    for key in ("header", "aside", "footer"):  # every region on the page, inside its margins
         x, y, w, h = report["regions"][key]
         assert x >= wo.MARGIN - 0.01 and y >= wo.MARGIN - 0.01 and x + w <= wo.PW - wo.MARGIN + 0.01 and y + h <= wo.PH - wo.MARGIN + 0.01
+    for x, y, w, h in report["regions"]["views"]:
+        assert x >= wo.MARGIN - 0.01 and y >= wo.MARGIN - 0.01 and x + w <= wo.PW - wo.MARGIN + 0.01 and y + h <= wo.PH - wo.MARGIN + 0.01
+        assert h > 400, "the drawings take the space the component table used"
 
 
 # ---- the dining chair ----
@@ -99,7 +102,6 @@ def test_the_legs_are_legs_not_a_44_cm_board(chair):
         assert r["kind"] != "board" or r["dims"]["thickness"] <= 60, r  # no board thicker than 6 cm, ever
     text = " ".join(report["texts"])
     assert "44.4 × " not in text.replace("× 44.4", ""), "44.4 is a length, never a board side"
-    assert re.search(r"(Legs|أرجل)", text) and " 24" in f" {text}", "6 chairs × 4 legs"
     assert any(t.endswith(("44.4 سم", "44.4 cm")) for t in (p.text for p in labels(report))), "one leg's length drawn on the leg"
 
 
@@ -161,7 +163,7 @@ def test_the_schedule_groups_only_identical_parts_and_counts_hardware_as_sets(wa
     assert not any(re.search(r"tooth|keyway|blade", r["name"], re.I) for r in rows), "lock fragments are one lock set"
     glass = [r for r in rows if r["kind"] == "glass"]
     assert len(glass) == 1 and glass[0]["dims"]["thickness"] <= 10, "only the mirror is glass, not its surround or backing"
-    assert report["schedule_shown"] == report["schedule_total"]
+    assert report["schedule_total"] == len(rows) and report["schedule_shown"] == 0, "the full list is kept; the page has no component table"
 
 
 # ---- the dimension engine on the final page ----
@@ -261,7 +263,7 @@ def test_an_older_capture_still_makes_one_page_and_never_a_fake_board_thickness(
     legs = next(r for r in report["schedule"] if r["name"] == "Legs")
     assert legs["kind"] == "assembly" and legs["envelope"] and "thickness" not in legs["dims"], "a fused legs envelope is an assembly, not a 44.4 cm board"
     assert legs["verify"]
-    assert any("يُراجع قبل التنفيذ" in t for t in report["texts"])
+    assert not any("يُراجع قبل التنفيذ" in t or "Verify before fabrication" in t for t in report["texts"]), "no confirmation demand on the page"
 
 
 def test_long_customer_instructions_are_never_cut_silently():
@@ -369,7 +371,7 @@ def test_materials_are_grouped_specified_and_every_reference_resolves(grey):
         assert "كما في التصميم" not in m["name"] and "As designed" not in m["name"]
         assert m["source"] == "model", "from the model's analysis: an estimate"
     text = " ".join(report["texts"])
-    assert re.search(r"(Estimated from the photo — confirm with the customer|تقديري من الصورة — يُؤكد مع العميل)", text), "and said so on the page"
+    assert not re.search(r"(confirm with the customer|يُؤكد مع العميل)", text), "no confirmation demand on the page"
     doors = next(m for m in mats.values() if "P6" in m["refs"])
     assert {"P6", "P7", "P8", "P9", "P10", "P11", "P12", "P13"} <= set(doors["refs"])
 
@@ -378,8 +380,8 @@ def test_grouped_rows_are_named_for_their_parts_and_the_tables_balance(grey):
     _, report = grey
     names = {r["ref"]: wo.shop_name(r, "en") for r in report["schedule"]}
     assert "Side panels" in names.values() and "Top and bottom panels" in names.values()
-    assert sorted(report["schedule_columns"]) == [6, 7], "13 rows in two tables of even height"
-    assert report["schedule_shown"] == report["schedule_total"] == 13
+    assert report["schedule_columns"] == [] and report["schedule_shown"] == 0, "no component table on the page"
+    assert report["schedule_total"] == 13, "every component stays in the linked specification"
 
 
 def test_unknown_materials_are_said_to_be_unspecified():

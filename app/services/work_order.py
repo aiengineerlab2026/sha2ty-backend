@@ -3,19 +3,19 @@
 Layout (adaptive, planned before anything is drawn):
   header     logo, "Furniture Work Order", reference, the piece's name and its QUANTITY, date, deadline, place,
              customer (when the reader may see it), budget (when given)
-  drawings   the technical views the capture planned (frontend lib/designs/workOrder.ts): closed + opened for complex
-             furniture, a main view + supporting orthographic ones for simpler pieces — ~78 % of the main area
-  aside      the expected final appearance (small) and the material schedule (swatch, name, category, board
-             thickness, finish, colour, which components)
-  bottom     the component schedule (ID, name, qty per unit, total, sizes, material) and the customer's requirements;
-             a neutral footer, the request's QR link, "1 / 1"
+  drawings   the technical views the capture planned (frontend lib/designs/workOrder.ts): closed + an unobstructed
+             interior for complex furniture, a main view + supporting orthographic ones for simpler pieces.
+             They take the page the component table used to take.
+  aside      the expected final appearance (small), materials and finishes, manufacturing notes, the customer's
+             requirements, and the request's QR link (the full component list lives there)
+  footer     "1 / 1"
 
 Dimensions are drawn here as vectors, from data (frontend captureViews: each measured edge's two ends on its
 picture and its true 3D value): extension lines, a dimension line with arrows, the value written parallel to the
 line (never upside down), on parallel lanes per side (parts nearest, overall outermost). Every label is a rotated
 polygon checked against every other label, dimension line, extension line, the drawing's silhouette (outside
 dimensions), the view's title and its panel's edges (shapely); one that finds no clean place becomes a numbered
-callout listed under its view (its size is in the schedule too) — never dropped, never shrunk below 7.5 pt.
+callout (its component ID; the full list is in the linked request) — never dropped, never shrunk below 9.5 pt.
 Nothing here measures a picture: every number is the capture's.
 """
 
@@ -49,16 +49,15 @@ MARGIN = 8 / 25.4 * 72  # 8 mm print-safe
 INNER = HexColor("#334155")
 DIM = HexColor("#0F2A4A")
 EXT = HexColor("#7C8DA4")
-SOFTBG = HexColor("#F6F7F9")
 TEAL = HexColor("#0E7C66")
 GOLD_REF = HexColor("#9A5B00")
 
-DIM_PT = 8.0  # dimension text (priority 1–2)
-DIM_MIN_PT = 7.5  # the smallest it is ever drawn (priority 3)
-ARROW = 4.2  # arrow head length, pt
-GAP = 2.2  # extension line gap from the model, pt
-LANE = 12.5  # lane spacing, pt (a label's height + air)
-FIRST_LANE = 10.0  # first lane's distance from the measured edge, pt
+DIM_PT = 11.0  # dimension text, large enough to read on a printed A4
+DIM_MIN_PT = 9.5  # the smallest it is ever drawn (a repeated detail)
+ARROW = 5.4  # arrow head length, pt
+GAP = 2.6  # extension line gap from the model, pt
+LANE = 16.0  # lane spacing, pt (a label's height + air)
+FIRST_LANE = 13.0  # first lane's distance from the measured edge, pt
 CELL = 3.0  # silhouette grid, pt
 CALLOUT_R = 7.2  # a component ID's circle (P12 at 6 pt)
 
@@ -70,7 +69,7 @@ L: dict[str, dict[str, str]] = {
         "materials": "Materials and finishes", "schedule": "Component schedule", "id": "ID", "part": "Component", "per": "Per unit",
         "total": "Total", "sizes": "Dimensions", "mat": "Mat.", "requirements": "Customer requirements", "none": "No additional requirements.",
         "more_rows": "+{n} more components in the full schedule (scan the code)", "continued": "… continued in the full request (scan the code)",
-        "verify": "Verify before fabrication", "envelope": "overall", "footer": "Dimensions are derived from the design and should be verified before cutting and fabrication.",
+        "verify": "Verify before fabrication", "envelope": "overall", "footer": "Sizes are drawn on the views. Every component measurement is in the linked request.",
         "scan": "Full request, 3D model and all measurements", "page": "1 / 1", "generated": "Generated", "added": "added",
         "w": "W", "h": "H", "d": "D", "seat": "Seat height", "clear": "clear", "thk": "Thk.", "rod": "Rod", "L": "L", "dia": "Ø",
         "board": "Board", "solid": "Solid wood", "paint": "Paint", "fabric": "Upholstery fabric", "glass": "Glass / mirror", "metal": "Metal",
@@ -93,7 +92,7 @@ L: dict[str, dict[str, str]] = {
         "materials": "الخامات والتشطيبات", "schedule": "جدول المكونات", "id": "الرقم", "part": "المكون", "per": "للقطعة",
         "total": "الإجمالي", "sizes": "المقاسات", "mat": "الخامة", "requirements": "طلبات العميل", "none": "لا توجد طلبات إضافية.",
         "more_rows": "+{n} مكونات أخرى في الجدول الكامل (امسح الكود)", "continued": "… التكملة في الطلب الكامل (امسح الكود)",
-        "verify": "يُراجع قبل التنفيذ", "envelope": "مقاس كلي", "footer": "المقاسات مستخرجة من التصميم، وتُراجع قبل القص والتنفيذ.",
+        "verify": "يُراجع قبل التنفيذ", "envelope": "مقاس كلي", "footer": "المقاسات مرسومة على المناظر. مقاس كل مكون في الطلب المرتبط.",
         "scan": "الطلب كاملاً والنموذج ثلاثي الأبعاد وكل المقاسات", "page": "1 / 1", "generated": "أُنشئ", "added": "مضاف",
         "w": "عرض", "h": "ارتفاع", "d": "عمق", "seat": "ارتفاع المقعد", "clear": "صافي", "thk": "سُمك", "rod": "ماسورة", "L": "طول", "dia": "قطر",
         "board": "ألواح", "solid": "خشب طبيعي", "paint": "دهان", "fabric": "قماش تنجيد", "glass": "زجاج / مرآة", "metal": "معدن",
@@ -352,36 +351,29 @@ def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, fl
 # ---------------------------------------------------------------- page planning
 
 
-def regions(complexity: str, n_views: int, bottom: float, cap: float = 0.34) -> dict[str, Any]:
-    """The page's regions (x, y, w, h in pt, y up). The bottom section is as tall as its content needs (the
-    schedule's rows per column, the construction details, the customer's notes) within limits; the drawings take
-    everything else, so they stay the largest content."""
+def regions(complexity: str, n_views: int) -> dict[str, Any]:
+    """The page's regions (x, y, w, h in pt, y up). No component table: the drawings take that space. A narrow
+    sidebar holds the appearance, materials, shop notes and the link to the full specification."""
     x0, y0, w, h = MARGIN, MARGIN, PW - 2 * MARGIN, PH - 2 * MARGIN
-    header = 44.0
-    footer = 12.0
-    bottom = min(max(bottom, 74.0), cap * h)
-    main_h = h - header - footer - bottom - 12
-    main_y = y0 + footer + bottom + 8
-    aside_w = 0.215 * w
-    draw_w = w - aside_w - 8
+    header, footer, gap = 44.0, 11.0, 4.0
+    main_y = y0 + footer + gap
+    main_h = h - header - footer - gap
+    aside_w = 0.195 * w
+    draw_w = w - aside_w - gap
     views: list[tuple[float, float, float, float]] = []
     if n_views <= 1:
         views = [(x0, main_y, draw_w, main_h)]
-    elif complexity == "complex" or n_views == 2:
-        first = 0.47 if complexity == "complex" else 0.6
-        a = draw_w * first - 4
-        views = [(x0, main_y, a, main_h), (x0 + a + 8, main_y, draw_w - a - 8, main_h)]
+    elif n_views >= 3 and complexity != "complex":
+        # A third view only when the capture asked for one (a part the two main views cannot show).
+        a = draw_w * 0.62 - 3
+        half = (main_h - 4) / 2
+        views = [(x0, main_y, a, main_h), (x0 + a + 4, main_y + half + 4, draw_w - a - 4, half), (x0 + a + 4, main_y, draw_w - a - 4, half)]
     else:
-        a = draw_w * 0.56 - 4
-        half = (main_h - 8) / 2
-        views = [(x0, main_y, a, main_h), (x0 + a + 8, main_y + half + 8, draw_w - a - 8, half), (x0 + a + 8, main_y, draw_w - a - 8, half)]
-    aside = (x0 + draw_w + 8, main_y, aside_w, main_h)
-    side_w = 0.31 * w
-    return {
-        "header": (x0, PH - MARGIN - header, w, header), "views": views, "aside": aside,
-        "schedule": (x0, y0 + footer + 4, w - side_w - 8, bottom), "notes": (x0 + w - side_w, y0 + footer + 4, side_w, bottom),
-        "footer": (x0, y0, w, footer),
-    }
+        first = 0.5 if complexity == "complex" else 0.62
+        a = draw_w * first - 3
+        views = [(x0, main_y, a, main_h), (x0 + a + 4, main_y, draw_w - a - 4, main_h)]
+    aside = (x0 + draw_w + gap, main_y, aside_w, main_h)
+    return {"header": (x0, PH - MARGIN - header, w, header), "views": views, "aside": aside, "footer": (x0, y0, w, footer)}
 
 
 # ---------------------------------------------------------------- materials (resolved, grouped, every one listed)
@@ -685,14 +677,14 @@ def draw_dims(c: Canvas, lay: DimLayout, rtl: bool) -> None:
     c.setLineCap(1)
     for p in lay.placed:  # extension lines first, then dimension lines, then labels (no line ever over a label)
         c.setStrokeColor(EXT)
-        c.setLineWidth(0.35)
+        c.setLineWidth(0.7)
         for e0, e1 in p.ext:
             c.line(*e0, *e1)
     for p in lay.placed:
         col = TEAL if p.dim.get("label", "").startswith("compartment") else DIM
         c.setStrokeColor(col)
         c.setFillColor(col)
-        c.setLineWidth(0.6)
+        c.setLineWidth(1.15)
         L_ = math.dist(p.a, p.b) or 1
         u = ((p.b[0] - p.a[0]) / L_, (p.b[1] - p.a[1]) / L_)
         if p.short:
@@ -753,11 +745,9 @@ def _image_box(region: tuple[float, float, float, float], px: tuple[int, int], t
 
 
 # Printed sizes and line heights (≈ 1.3–1.45 × the font), one set for the whole page.
-SCHED_PT, SCHED_LH, ROW_PAD, HEAD_PT = 8.2, 10.8, 2.2, 7.8  # the component schedule
-SPEC_PT, SPEC_LH = 7.8, 10.8  # the construction details
-NOTE_PT, NOTE_LH = 8.0, 11.2  # the customer's requirements
-MAT_PT, MAT_LH, MAT_SMALL, MAT_SMALL_LH, MAT_GAP = 8.0, 10.6, 7.0, 9.6, 6.0  # the materials
-TABLE_GAP = 12.0
+SPEC_PT, SPEC_LH = 7.4, 9.2  # the construction details
+NOTE_PT, NOTE_LH = 7.4, 9.2  # the customer's requirements
+MAT_PT, MAT_LH, MAT_SMALL, MAT_SMALL_LH, MAT_GAP = 7.6, 9.4, 6.6, 8.2, 3.0  # the materials
 
 
 def _balanced(rows: list[Any], heights: list[float], tables: int) -> list[list[Any]]:
@@ -798,56 +788,14 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     schedule = [dict(r) for r in (wo.get("schedule") or legacy_schedule(meta.get("parts") or []))]
     colors = {p.get("id"): p.get("color") for p in meta.get("parts") or []}
     mats, mat_of = materials_of(design, schedule, colors, lang, model_materials)
-    chosen_mm = {r["ref"]: next(((m.get("material") or {}).get("thickness_mm") for m in design.get("materials") or [] if m.get("part_id") in r.get("ids", []) and (m.get("material") or {}).get("thickness_mm")), None)
-                 for r in schedule}
     complexity = wo.get("complexity") or ("complex" if (meta.get("opened") or 0) else "medium")
     shown_views = views or []
     specs = spec_lines(wo.get("specs") or [], T, lang)
     note = (task.get("description") or "").strip()
 
-    # The bottom section is as tall as its content (each row and line measured at its printed size), the drawings
-    # take the rest. Text wraps rather than being cut: a long name or size takes a second line in its row.
-    x_all = PW - 2 * MARGIN
-    side_w = 0.31 * x_all
-    sched_w = x_all - side_w - 8
-    tables = 2 if len(schedule) > 6 else 1
-    table_w = (sched_w - TABLE_GAP * (tables - 1)) / tables
-    single = quantity == 1  # one piece: per unit and total are the same number, one column
-    # a very long schedule a little smaller (7.8 pt, still printed readable) so the drawings keep their room
-    s_pt, s_lh, pad = (SCHED_PT, SCHED_LH, ROW_PAD) if len(schedule) <= 18 else (7.8, 10.2, 2.0)
-    order = ["id", "part", "qty_col", "sizes", "mat"] if single else ["id", "part", "per", "total", "sizes", "mat"]
-    head = {k: ("#" if k == "id" else T[k]) for k in order}
-    texts = {r["ref"]: {"id": r["ref"], "part": shop_name(r, lang) + (f" ({T['added']})" if r.get("added") else ""),
-                        "qty_col": str(r["quantity"] * quantity), "per": str(r["quantity"]), "total": str(r["quantity"] * quantity),
-                        "sizes": size_text(r, T, chosen_mm.get(r["ref"])) + (f" · {T['verify']}" if r.get("verify") else ""), "mat": mat_of.get(r["ref"], "—")} for r in schedule}
-
-    def need(k: str) -> float:  # a column's own width: its heading and its longest value (bold where drawn bold)
-        values = [pdfmetrics.stringWidth(shaped(t[k]), "Sans-Bold" if k in ("id", "total", "qty_col") else "Sans", s_pt) for t in texts.values()]
-        return max([pdfmetrics.stringWidth(shaped(head[k]), "Sans-Bold", HEAD_PT), *values]) + 8
-
-    widths = {k: need(k) for k in order if k not in ("part", "sizes")}
-    free = table_w - sum(widths.values())
-    widths["sizes"] = min(need("sizes"), 0.56 * free)  # the sizes on one line where they can be, the name the rest
-    widths["part"] = free - widths["sizes"]
-    keys = [(k, widths[k] / table_w) for k in order]
-    cells_of: dict[str, dict[str, list[str]]] = {}
-    for r in schedule:
-        t_ = texts[r["ref"]]
-        cells_of[r["ref"]] = {k: (wrap(t_[k], "Sans", s_pt, widths[k] - 6, 2) if k in ("part", "sizes") else [t_[k]]) for k in order}
-    row_h = {r["ref"]: 2 * pad + s_lh * max(len(v) for v in cells_of[r["ref"]].values()) for r in schedule}
-    cols = _balanced(schedule, [row_h[r["ref"]] for r in schedule], tables)
-    note_w = side_w - 12 - (46 if page_url else 0)
-    note_lines = wrap(note, "Sans", NOTE_PT, note_w, 1000) if note else []
-    spec_wrapped = [wrap(line, "Sans", SPEC_PT, note_w, 2) for line in specs]
-    side_need = 12 + (16 + NOTE_LH * min(len(note_lines), 8) if note else 14) + (18 + SPEC_LH * sum(len(x) for x in spec_wrapped) if specs else 0)
-    sched_need = 30 + max(sum(row_h[r["ref"]] for r in col) for col in cols)
-    # a long schedule may take up to 40 % of the page; the drawings keep the larger share
-    R = regions(complexity, len(shown_views), max(sched_need, side_need), 0.4 if len(schedule) > 14 else 0.34)
-    room_h = R["schedule"][3] - 30
-    hidden_rows = 0
-    while max(sum(row_h[r["ref"]] for r in col) for col in cols) > room_h + 0.5 and len(schedule) - hidden_rows > 1:
-        hidden_rows += 1  # more than the tables hold: the rest is online (said so, never dropped silently)
-        cols = _balanced(schedule[: len(schedule) - hidden_rows], [row_h[r["ref"]] for r in schedule[: len(schedule) - hidden_rows]], tables)
+    # No component table. The drawings take that space; the sidebar holds the appearance, materials,
+    # shop notes and the link to the full specification (every component size stays in `schedule`).
+    R = regions(complexity, len(shown_views))
     out = io.BytesIO()
     c = Canvas(out, pagesize=(PW, PH), pageCompression=1)
     c.setTitle(f"{T['title']}: {task.get('title') or ''}")
@@ -955,9 +903,9 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     SW = 20.0
 
     def mat_lines(g: dict[str, Any], width: float, lines: int = 2) -> tuple[list[str], list[str], list[str]]:
-        tag = T["confirmed"] if g["source"] == "chosen" else T["estimated_tag"] if g["source"] == "model" else T["unspecified_tag"]
+        # Finish and board only. No "confirm with the customer" line on the printed page.
         name = wrap(g["name"], "Sans-Bold", MAT_PT, width - 22, lines)
-        detail = wrap(" · ".join(x for x in (tag, g.get("detail") or "") if x), "Sans", MAT_SMALL, width, lines)
+        detail = wrap(g.get("detail") or "", "Sans", MAT_SMALL, width, lines) if g.get("detail") else []
         refs = wrap(", ".join(g["refs"]), "Sans", MAT_SMALL, width, lines)
         return name, detail, refs
 
@@ -965,8 +913,17 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         name, detail, refs = mat_lines(g, width, lines)
         return max(SW + 4, MAT_LH * len(name) + MAT_SMALL_LH * (len(detail) + len(refs))) + MAT_GAP
 
-    # One column, full; else one column, compact (one line each); only then two columns (compact).
-    room = 0.76 * ah - 18
+    # The photo stays small. Materials, shop notes and the link share the rest of the sidebar.
+    note_w = aw - 8
+    note_lines = wrap(note, "Sans", NOTE_PT, note_w, 1000) if note else []
+    spec_wrapped = [wrap(line, "Sans", SPEC_PT, note_w, 2) for line in specs]
+    spec_h = (12 + SPEC_LH * sum(len(x) for x in spec_wrapped)) if specs else 0
+    none_lines = [] if note else wrap(f"{T['requirements']}: {T['none']}", "Sans", NOTE_PT, note_w, 2)
+    note_h = (12 + NOTE_LH * min(len(note_lines), 5)) if note else (4 + NOTE_LH * len(none_lines))
+    qr_h = 50 if page_url else 0
+    # Materials keep a real share. Whatever is left goes to the appearance photo, so a short sidebar
+    # does not leave a blank band above the link.
+    room = max(64.0, ah * 0.38)
     lines, two = 2, False
     heights = [block_h(g, aw - SW - 6, 2) for g in mats]
     if sum(heights) > room:
@@ -979,7 +936,8 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         heights = [block_h(g, col_w - SW - 6, 1) for g in mats]
     split_ = _balanced(list(range(len(mats))), heights, 2) if two else [list(range(len(mats)))]
     need_h = max(sum(heights[i] for i in col) for col in split_)
-    pic_h = max(0.24 * ah, min(0.42 * ah, ah - 18 - need_h))
+    used = 18 + need_h + spec_h + note_h + qr_h
+    pic_h = min(0.42 * ah, max(72.0, ah - used))
     c.setStrokeColor(LINE)
     c.roundRect(ax, ay + ah - pic_h, aw, pic_h, 4, stroke=1, fill=0)
     sh.text(aside, 6, ay + ah - 12, T["appearance"], 8.4, bold=True)
@@ -1021,9 +979,8 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         for k, line in enumerate(name):
             sh.text(region, SW + 6 + (idw + 5 if k == 0 else 0), y, line, MAT_PT, bold=True, width=width - (idw + 5 if k == 0 else 0))
             y -= MAT_LH
-        tag_colour = HexColor("#1F7A4D") if g["source"] == "chosen" else HexColor("#9A5B00")
-        for k, line in enumerate(detail):
-            sh.text(region, SW + 6, y + 1.2, line, MAT_SMALL, color=tag_colour if k == 0 else MUTED, width=width)
+        for line in detail:
+            sh.text(region, SW + 6, y + 1.2, line, MAT_SMALL, color=MUTED, width=width)
             y -= MAT_SMALL_LH
         for line in refs:
             sh.text(region, SW + 6, y + 1.2, line, MAT_SMALL, color=NAVY, width=width)
@@ -1031,82 +988,60 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         drawn_refs.append(g["ref"])
     report["materials_drawn"] = drawn_refs
 
-    # ---- bottom: the component schedule, one or two tables balanced by their real row heights
-    sx_, sy_, sw_all, shh = R["schedule"]
-    sh.text(R["schedule"], 0, sy_ + shh - 10, T["schedule"], 9, bold=True)
-    head_y = sy_ + shh - 26
-    for ci, rows in enumerate(cols):
-        k = len(cols) - 1 - ci if rtl else ci
-        region = (sx_ + k * (table_w + TABLE_GAP), sy_, table_w, shh)
-        c.setFillColor(SOFTBG)
-        c.rect(region[0], head_y - 4.5, table_w, 15, stroke=0, fill=1)
-        xs, acc = [], 0.0
-        for key, share in keys:
-            xs.append((key, acc * table_w, share * table_w))
-            acc += share
-        for key, cx, cw in xs:
-            sh.text(region, cx + 3, head_y, head[key], HEAD_PT, bold=True, color=MUTED)
-        ry = head_y - 4.5
-        for r in rows:
-            h = row_h[r["ref"]]
-            for key, cx, cw in xs:
-                warn = key == "sizes" and r.get("verify")
-                for n, line in enumerate(cells_of[r["ref"]][key]):
-                    sh.text(region, cx + 3, ry - pad - s_pt - n * s_lh + 1, line, s_pt, bold=key in ("id", "total", "qty_col"),
-                            color=HexColor("#9A5B00") if warn else NAVY)
-            ry -= h
-            c.setStrokeColor(LINE)
-            c.setLineWidth(0.3)
-            c.line(region[0], ry, region[0] + table_w, ry)
-        if hidden_rows and ci == len(cols) - 1:
-            sh.text(region, 3, ry - 11, T["more_rows"].format(n=hidden_rows), 7.6, color=MUTED, width=table_w - 6)
-    report["schedule_shown"] = sum(len(rows) for rows in cols)
+    # The component list stays in the report (and the linked request). It is not drawn on this page.
+    report["schedule_shown"] = 0
     report["schedule_total"] = len(schedule)
-    report["schedule_columns"] = [len(rows) for rows in cols]
-    report["schedule_font"] = s_pt
-    report["row_heights"] = row_h
+    report["schedule_columns"] = []
+    report["schedule_font"] = None
+    report["row_heights"] = {}
 
-    # ---- bottom right: the customer's requirements (as tall as they are), the construction details, the QR link
-    nx, ny, nw, nh = R["notes"]
-    notes = R["notes"]
-    c.setFillColor(HexColor("#FFF8EC"))
-    c.roundRect(nx, ny, nw, nh, 4, stroke=0, fill=1)
-    q = 42 if page_url else 0
-    yy = ny + nh - 13
+    # Shop notes under the materials, in the sidebar. Specs first (how to build it), then the customer's words.
+    floor = min(tops) - 8
+    q = 40 if page_url else 0
+    # Notes stop above the link. A short note lets the link sit right under it; a long one keeps the link.
+    bottom = ay + (q + 16 if page_url else 2)
+    yy = floor
     report["notes_cut"] = False
-    spec_room = 18 + SPEC_LH * sum(len(x) for x in spec_wrapped) if specs else 0
-    if note:
-        sh.text(notes, 6, yy, T["requirements"], 8.8, bold=True)
-        yy -= 4
-        room = max(1, int((nh - 22 - spec_room) // NOTE_LH))
-        cut = len(note_lines) > room
-        for line in (note_lines[: room - 1] + [T["continued"]]) if cut else note_lines:
-            yy -= NOTE_LH
-            sh.text(notes, 6, yy, line, NOTE_PT, color=HexColor("#9A5B00") if line == T["continued"] else NAVY, width=note_w)
-        report["notes_cut"] = cut
-        yy -= 16
-    else:
-        sh.text(notes, 6, yy, f"{T['requirements']}: {T['none']}", NOTE_PT, color=MUTED, width=note_w)
-        yy -= 17
     shown_specs = 0
-    if specs:
-        sh.text(notes, 6, yy, T["specs"], 8.8, bold=True)
-        yy -= 4
-        for lines in spec_wrapped:
-            if yy - SPEC_LH * len(lines) < ny + 2:
+    if specs and yy - 12 > bottom:
+        sh.text(aside, 0, yy, T["specs"], 8.2, bold=True)
+        yy -= 3
+        for lines_ in spec_wrapped:
+            if yy - SPEC_LH * len(lines_) < bottom:
                 break
-            for n, line in enumerate(lines):
+            for n, line in enumerate(lines_):
                 yy -= SPEC_LH
-                sh.text(notes, 6 + (8 if n else 0), yy, line, SPEC_PT, color=NAVY, width=note_w - (8 if n else 0))
+                sh.text(aside, 8 if n else 0, yy, line, SPEC_PT, color=NAVY, width=note_w - (8 if n else 0))
             shown_specs += 1
+        yy -= 6
+    if note and yy - NOTE_LH > bottom:
+        sh.text(aside, 0, yy, T["requirements"], 8.2, bold=True)
+        yy -= 2
+        room_lines = max(1, int((yy - bottom) // NOTE_LH))
+        cut = len(note_lines) > room_lines
+        for line in (note_lines[: room_lines - 1] + [T["continued"]]) if cut else note_lines:
+            yy -= NOTE_LH
+            if yy < bottom:
+                break
+            sh.text(aside, 0, yy, line, NOTE_PT, color=HexColor("#9A5B00") if line == T["continued"] else NAVY, width=note_w)
+        report["notes_cut"] = cut
+    elif none_lines and yy - NOTE_LH > bottom:
+        for line in none_lines:
+            yy -= NOTE_LH
+            if yy < bottom:
+                break
+            sh.text(aside, 0, yy, line, NOTE_PT, color=MUTED, width=note_w)
     report["specs_shown"] = shown_specs
     report["specs"] = specs
-    if page_url:  # at the end of the reading line: right in English, left in Arabic
-        qx = nx + 5 if rtl else nx + nw - q - 5
-        qr(c, page_url, qx, ny + 10, q)
+    if page_url:
+        qr_y = max(ay + 2, yy - q - 10)
+        qx = ax if rtl else ax + aw - q
+        qr(c, page_url, qx, qr_y, q)
         c.setFont("Sans", 5.4)
         c.setFillColor(MUTED)
-        c.drawCentredString(qx + q / 2, ny + 4, shaped(fit(T["scan"], "Sans", 5.4, q + 24)))
+        cap = shaped(fit(T["scan"], "Sans", 5.4, aw - q - 8))
+        cap_y = qr_y + q / 2 - 2
+        (c.drawRightString if rtl else c.drawString)(ax + aw - 2 if rtl else ax + 2, cap_y, cap)
 
     # ---- footer
     fx, fy_, fw, _ = R["footer"]
