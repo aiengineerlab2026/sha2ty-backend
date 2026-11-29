@@ -60,19 +60,32 @@ def wardrobe(request):
 # ---- one page, landscape ----
 
 
-@pytest.mark.parametrize("name", ["chair", "wardrobe"])
-@pytest.mark.parametrize("lang", ["ar", "en"])
-def test_exactly_one_a4_landscape_page(name, lang):
-    pdf, report = build(name, lang)
-    assert len(pages(pdf)) == 1
-    assert b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
-    assert report["pages"] == 1 and "1 / 1" in " ".join(report["texts"])
+def _on_the_page(report):
     for key in ("header", "aside", "footer"):  # every region on the page, inside its margins
         x, y, w, h = report["regions"][key]
         assert x >= wo.MARGIN - 0.01 and y >= wo.MARGIN - 0.01 and x + w <= wo.PW - wo.MARGIN + 0.01 and y + h <= wo.PH - wo.MARGIN + 0.01
     for x, y, w, h in report["regions"]["views"]:
         assert x >= wo.MARGIN - 0.01 and y >= wo.MARGIN - 0.01 and x + w <= wo.PW - wo.MARGIN + 0.01 and y + h <= wo.PH - wo.MARGIN + 0.01
         assert h > 400, "the drawings take the space the component table used"
+
+
+@pytest.mark.parametrize("lang", ["ar", "en"])
+def test_a_simple_piece_stays_one_landscape_page(lang):
+    pdf, report = build("chair", lang)
+    assert len(pages(pdf)) == 1
+    assert b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
+    assert report["pages"] == 1 and "1 / 1" in " ".join(report["texts"])
+    _on_the_page(report)
+
+
+@pytest.mark.parametrize("lang", ["ar", "en"])
+def test_a_complex_piece_adds_component_pages_instead_of_crowding(lang):
+    pdf, report = build("wardrobe", lang)
+    assert report["pages"] == len(pages(pdf)) >= 2
+    assert b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
+    assert f"1 / {report['pages']}" in " ".join(report["texts"])
+    assert report["piece_count"] > 4 and report["schedule_shown"] == 0
+    _on_the_page(report)
 
 
 # ---- the dining chair ----
@@ -126,8 +139,9 @@ def test_the_wardrobe_shows_closed_and_opened_states(wardrobe):
     opened = [p.dim for p in views["open"]["placed"]]
     assert {"overall:0", "overall:1"} <= {d["id"] for d in closed}, "exterior sizes on the closed view"
     views_c = next(v for v in report["views"] if v["key"] == "closed")
-    widths = sum(1 for d in closed if d["chain"] == "x:top") + sum(1 for co in views_c["callouts"] if co.tag and "39" in co.text)
-    assert widths >= 3, "each door's width by the doors, or its schedule ID where there is no room"
+    assert not any(str(d["id"]).startswith(("door", "drawer")) for d in closed), "cutting sizes are not on the assembly"
+    assert len({co.tag for co in views_c["callouts"] if co.tag}) >= 3, "component numbers on the closed view"
+    assert any("168.4" in t for t in report["texts"]), "a door's cutting length is on its own drawing"
     assert any(d["label"].startswith("compartment") for d in opened), "interior clear sizes on the opened view"
     assert not any(d["label"].startswith("compartment") for d in closed)
     assert "overall:2" in {d["id"] for d in opened}  # depth where it shows
@@ -327,9 +341,9 @@ def grey(request):
     return build_grey(request.param)
 
 
-def test_7cc14255_one_landscape_page_with_its_labelled_requested_sizes(grey):
+def test_7cc14255_landscape_pages_with_its_labelled_requested_sizes(grey):
     pdf, report = grey
-    assert len(pages(pdf)) == 1 and b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
+    assert len(pages(pdf)) == report["pages"] >= 2 and b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
     text = " ".join(report["texts"])
     for pattern in (r"(Width: 180 cm|العرض: 180 سم)", r"(Height: 240 cm|الارتفاع: 240 سم)", r"(Depth: 60 cm|العمق: 60 سم)"):
         assert re.search(pattern, text)
@@ -348,14 +362,15 @@ def test_the_interior_view_hides_the_doors_and_keeps_the_cabinet_depth(grey):
     assert re.search(r"(doors hidden for clarity|بدون الأبواب للتوضيح)", text)
 
 
-def test_door_and_drawer_sizes_sit_on_the_parts(grey):
+def test_door_and_drawer_sizes_are_on_their_own_drawings(grey):
     _, report = grey
     closed = next(v for v in report["views"] if v["key"] == "closed")
-    on_parts = [p for p in closed["placed"] if p.dim["placement"] == "inside"]
-    assert sum(1 for p in on_parts if p.dim["label"] == "height") >= 6, "each door's height on the door"
-    assert any(p.dim["label"] == "width" and p.dim["id"].startswith("drawer") for p in on_parts)
+    assert not any(p.dim["placement"] == "inside" and p.dim["label"] in ("width", "height") for p in closed["placed"])
     refs = {r["ref"] for r in report["schedule"]}
-    assert all(co.tag in refs for co in closed["callouts"] if co.tag), "a marker is the component's schedule ID"
+    tags = {co.tag for co in closed["callouts"] if co.tag}
+    assert tags and tags <= refs, "a marker is the component's schedule ID"
+    text = " ".join(report["texts"])
+    assert "110.4" in text and "86.5" in text, "a door and a drawer front, with their cutting sizes"
     for p in closed["placed"]:  # no label covers hardware
         for b in closed["blocks"]:
             assert not p.label.intersects(b)
