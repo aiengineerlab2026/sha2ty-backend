@@ -28,6 +28,8 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 from PIL import Image
@@ -89,6 +91,8 @@ L: dict[str, dict[str, str]] = {
         "sp_plinth": "Plinth height", "sp_back_panel": "Back panel", "sp_shelves": "Shelves", "sp_edge_banding": "Edge banding",
         "sp_compartment": "Clear space {n}: W {w}{h} cm", "sp_open_clearance": "Door opening clearance: {total} cm (+{more} cm)",
         "sp_drawer_clearance": "Drawer pull-out clearance: {total} cm (+{more} cm)", "hinges_on": "Hinges on the {side}",
+        "m_board": "Board", "m_material": "Material", "m_colour": "Colour", "m_sheen": "Sheen", "m_thick": "Thickness", "m_unset": "Not specified",
+        "m_drawn": "drawn {mm} mm", "est_photo": "Estimated from the photo", "m_more": "+{n} more materials",
     },
     "ar": {
         "title": "طلب تنفيذ أثاث", "ref": "مرجع", "qty": "الكمية", "pcs": "قطعة", "date": "التاريخ", "deadline": "التسليم قبل",
@@ -115,6 +119,8 @@ L: dict[str, dict[str, str]] = {
         "sp_plinth": "ارتفاع الوزرة", "sp_back_panel": "لوح الظهر", "sp_shelves": "رفوف", "sp_edge_banding": "شريط الحواف",
         "sp_compartment": "صافي الفراغ {n}: عرض {w}{h} سم", "sp_open_clearance": "المساحة المطلوبة لفتح الباب: {total} سم (+{more} سم)",
         "sp_drawer_clearance": "المساحة المطلوبة لسحب الدرج: {total} سم (+{more} سم)", "hinges_on": "مفصلات على {side}",
+        "m_board": "اللوح", "m_material": "الخامة", "m_colour": "اللون", "m_sheen": "اللمعة", "m_thick": "السُمك", "m_unset": "غير محدد",
+        "m_drawn": "بالرسم {mm} مم", "est_photo": "تقديري من الصورة", "m_more": "+{n} خامات أخرى",
     },
 }
 
@@ -387,6 +393,13 @@ def split_assembly_dims(dims: list[dict[str, Any]], keep_parts: bool) -> tuple[l
     return essential, list(badges.values())
 
 
+CONTEXT_VERSION = 15  # captures from this version on draw every cut component in place (frontend WORK_ORDER_VERSION)
+
+
+class MissingDrawings(ValueError):
+    """A capture that should draw each component in place lacks some of those pictures (refs in `args[0]`)."""
+
+
 def manufacturing_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Pieces a workshop cuts or makes. Not hardware, upholstery, or an envelope of fused parts."""
     out = []
@@ -627,11 +640,171 @@ def _card_head(c: Canvas, sh: Sheet, box: tuple[float, float, float, float], row
     return line_y - 6 if (mat_name or estimated) else line_y + 8
 
 
-def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool) -> None:
-    """Each piece in its real place on the model. Four to a landscape page, fewer when the page would be cramped."""
+WOOD_MAPS = Path(__file__).resolve().parent.parent / "assets" / "woods"  # the site's built-in maps (frontend public/woods), small
+BUILT_IN_MAP = re.compile(r"/woods/([a-z0-9_-]+)\.(?:jpg|png|webp)")
+
+
+@lru_cache(maxsize=None)
+def _wood_map(name: str) -> bytes | None:
+    path = WOOD_MAPS / f"{name}.jpg"
+    return path.read_bytes() if re.fullmatch(r"[a-z0-9_-]+", name) and path.is_file() else None
+
+
+def swatch_image(g: dict[str, Any], textures: dict[str, bytes]) -> bytes | None:
+    """The material's own picture: the customer's texture, a built-in wood map, or the map of the wood or finish
+    they chose. None for a paint, an uploaded texture that could not be read, or a material without a map."""
+    url = g.get("texture") or ""
+    if url:
+        found = BUILT_IN_MAP.fullmatch(url)
+        return textures.get(url) or (_wood_map(found.group(1)) if found else None)
+    return _wood_map(g["wood"]) if g.get("wood") else None
+
+
+def draw_swatch(c: Canvas, g: dict[str, Any], textures: dict[str, bytes], x: float, y: float, size: float) -> None:
+    tex = swatch_image(g, textures)
+    if tex:
+        c.drawImage(ImageReader(io.BytesIO(tex)), x, y, size, size)
+    else:
+        c.setFillColor(HexColor(g.get("color") or "#EEF1F4"))
+        c.rect(x, y, size, size, stroke=0, fill=1)
+        if g.get("cls") in ("mirror", "glass") or g.get("kind") in ("glass", "mirror"):
+            c.setStrokeColor(WHITE)
+            c.setLineWidth(1.4)
+            c.line(x + 4, y + size - 3, x + size * 0.55, y + 3)
+        if not g.get("color"):  # nothing known: hatched, never a made-up colour
+            c.saveState()
+            p = c.beginPath()
+            p.rect(x, y, size, size)
+            c.clipPath(p, stroke=0, fill=0)
+            c.setStrokeColor(HexColor("#C3CAD3"))
+            c.setLineWidth(0.6)
+            for k in range(-int(size), int(size), 5):
+                c.line(x + k, y, x + k + size, y + size)
+            c.restoreState()
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.5)
+    c.rect(x, y, size, size, stroke=1, fill=0)
+
+
+PANEL_W, SWATCH, PANEL_PAD = 156.0, 28.0, 6.0
+P_NAME, P_NAME_LH, P_FACT, P_FACT_LH, P_GAP = 8.6, 10.6, 7.6, 9.6, 8.0
+HEX_END = re.compile(r"^(.*?)\s*(#[0-9A-F]{6})$")
+
+
+def _thickness(g: dict[str, Any], row: dict[str, Any], T: dict[str, str]) -> str | None:
+    """The chosen material's thickness, else the piece's own as drawn; both when they differ."""
+    drawn = (row.get("dims") or {}).get("thickness") if row.get("kind") in ("board", "glass") else None
+    chosen = g.get("thickness_mm")
+    if chosen:
+        far = drawn is not None and abs(float(chosen) - float(drawn)) >= 1
+        return f"{num(float(chosen))} {T['mm']}" + (f" · {T['m_drawn'].format(mm=num(float(drawn)))}" if far else "")
+    return f"{num(float(drawn))} {T['mm']}" if drawn else None
+
+
+def _panel_blocks(groups: list[dict[str, Any]], row: dict[str, Any], T: dict[str, str], room: float) -> tuple[list[dict[str, Any]], float, int]:
+    """Each material of the piece as lines that fit the panel; as many as fit `room` (the rest counted)."""
+    text_w = PANEL_W - 2 * PANEL_PAD - SWATCH - 5
+    blocks, used = [], PANEL_PAD * 2
+    for n, g in enumerate(groups):
+        facts = list(g.get("facts") or [])
+        thick = _thickness(g, row, T)
+        if thick:
+            facts.insert(min(len(facts), 2 if facts and facts[0][0] == T["m_material"] and len(facts) > 1 and facts[1][0] == T["m_board"] else 1), (T["m_thick"], thick))
+        title = g.get("title") or g.get("name") or ""
+        name = wrap(title, "Sans-Bold", P_NAME, text_w - 22, 2)
+        facts = [f for f in facts if f[1] != title]  # the title already says it
+        lines = []
+        for label, value in facts:
+            lw = pdfmetrics.stringWidth(shaped(f"{label}:"), "Sans", P_FACT) + 3
+            lines.append((f"{label}:", lw, wrap(value, "Sans-Bold", P_FACT, max(30.0, text_w - lw), 2)))
+        tag = T["est_photo"] if g.get("source") == "model" else None
+        height = max(SWATCH, P_NAME_LH * len(name) + P_FACT_LH * (sum(len(v) for _, _, v in lines) + bool(tag)))
+        more = len(groups) - n - 1
+        if blocks and used + P_GAP + height + (P_FACT_LH if more else 0) > room:
+            return blocks, used + P_FACT_LH, len(groups) - n
+        used += (P_GAP if blocks else 0) + height
+        blocks.append({"g": g, "name": name, "lines": lines, "tag": tag, "h": height})
+    return blocks, used, 0
+
+
+def draw_material_panel(c: Canvas, sh: Sheet, panel: tuple[float, float, float, float], blocks: list[dict[str, Any]], hidden: int, textures: dict[str, bytes], T: dict[str, str]) -> None:
+    x, y, w, h = panel
+    c.setFillColor(HexColor("#F8FAFC"))
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.5)
+    c.roundRect(x, y, w, h, 3, stroke=1, fill=1)
+    inner = (x + PANEL_PAD, y, w - 2 * PANEL_PAD, h)
+    top = y + h - PANEL_PAD
+    for k, b in enumerate(blocks):
+        if k:
+            c.setStrokeColor(LINE)
+            c.line(x + PANEL_PAD, top - P_GAP / 2 + 0.5, x + w - PANEL_PAD, top - P_GAP / 2 + 0.5)
+            top -= P_GAP
+        g = b["g"]
+        draw_swatch(c, g, textures, sh.xbox(inner, 0, SWATCH), top - SWATCH, SWATCH)
+        tx = SWATCH + 5
+        yy = top  # each line takes its height; the text sits on its lower part
+        for n, line in enumerate(b["name"]):
+            yy -= P_NAME_LH
+            off = 0
+            if n == 0:
+                off = sh.text(inner, tx, yy + 2.4, g["ref"], P_NAME, bold=True, color=GOLD_REF) + 4
+            sh.text(inner, tx + off, yy + 2.4, line, P_NAME, bold=True, color=NAVY, width=inner[2] - tx - off)
+        for label, lw, values in b["lines"]:
+            for n, value in enumerate(values):
+                yy -= P_FACT_LH
+                if n == 0:
+                    sh.text(inner, tx, yy + 2.2, label, P_FACT, color=MUTED)
+                # a colour code drawn on its own: "#" would move to the far end inside Arabic text
+                word, code = (HEX_END.match(value).groups() if HEX_END.match(value) else (value, ""))
+                ww = sh.text(inner, tx + lw, yy + 2.2, word, P_FACT, bold=True, color=INNER, width=inner[2] - tx - lw) if word else -4
+                if code:
+                    sh.text(inner, tx + lw + ww + 4, yy + 2.2, code, P_FACT, color=INNER)
+        if b["tag"]:
+            yy -= P_FACT_LH
+            sh.text(inner, tx, yy + 2.2, b["tag"], P_FACT, bold=True, color=GOLD_REF, width=inner[2] - tx)
+        top -= b["h"]
+    if hidden:
+        sh.text(inner, 0, top - P_FACT_LH, T["m_more"].format(n=hidden), P_FACT, color=MUTED)
+
+
+def _ink(image: bytes) -> tuple[int, int, int, int] | None:
+    """Where the drawing has ink, in image pixels (left, top, right, bottom)."""
+    return Image.open(io.BytesIO(image)).convert("L").point(lambda v: 255 if v < 247 else 0).getbbox()
+
+
+def _place_panel(area: tuple[float, float, float, float], ib: tuple[float, float, float, float], px: tuple[int, int], image: bytes, height: float,
+                 rtl: bool) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float], tuple[float, float, float, float], bool]:
+    """(the material panel, the drawing's own region, the image box, whether the panel lies inside that region).
+    The drawing keeps its scale: beside it when the card's whitespace allows (the picture slides over, its blank
+    margin clipped), else in a corner clear of the model, else over the start-top corner."""
+    ax, ay, aw, ah = area
+    s = ib[2] / px[0]
+    bb = _ink(image) or (0, 0, px[0], px[1])
+    cx0, cx1 = ib[0] + bb[0] * s, ib[0] + bb[2] * s
+    cy0, cy1 = ib[1] + ib[3] - bb[3] * s, ib[1] + ib[3] - bb[1] * s
+    room = 34.0  # the dimension lanes beside the model
+    side = PANEL_W + 2 * PANEL_PAD
+    py = ay + ah - PANEL_PAD - height
+    if (cx1 - cx0) + 2 * room <= aw - side:
+        panel = (ax + aw - PANEL_PAD - PANEL_W if rtl else ax + PANEL_PAD, py, PANEL_W, height)
+        region = (ax, ay, aw - side, ah) if rtl else (ax + side, ay, aw - side, ah)
+        dx = region[0] + region[2] / 2 - (cx0 + cx1) / 2
+        return panel, region, (ib[0] + dx, ib[1], ib[2], ib[3]), False
+    grown = rect(cx0 - room, cy0 - room, cx1 + room, cy1 + room)
+    start, end = (ax + aw - PANEL_PAD - PANEL_W, ax + PANEL_PAD) if rtl else (ax + PANEL_PAD, ax + aw - PANEL_PAD - PANEL_W)
+    for x0, y0 in ((start, py), (start, ay + PANEL_PAD), (end, py), (end, ay + PANEL_PAD)):
+        if not rect(x0, y0, x0 + PANEL_W, y0 + height).intersects(grown):
+            return (x0, y0, PANEL_W, height), area, ib, True
+    return (start, py, PANEL_W, height), area, ib, True
+
+
+def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool,
+                       textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None) -> None:
+    """Each piece in its real place on the model, its materials beside it. Four to a landscape page."""
     by_ref = {r.get("ref"): r for r in schedule}
-    names = {m["ref"]: m for m in mats}
     estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
+    cards = report.setdefault("cards", []) if report is not None else []
     per = 4
     pages = math.ceil(len(shots) / per)
     for i in range(pages):
@@ -657,24 +830,36 @@ def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images
             row = by_ref.get(shot.get("ref")) or {"ref": shot.get("ref"), "name": shot.get("ref"), "quantity": 1}
             col, r = n % cols, n // cols
             box = (left + col * (cw + gap), top - (r + 1) * ch - r * gap, cw, ch)
-            mat_ref = mat_of.get(shot.get("ref") or "")
-            mat = names.get(mat_ref or "")
+            # every material the piece is made of (several when its parts differ), in M order
+            here = [m for m in mats if row.get("ref") in m["refs"]] or [m for m in mats if m["ref"] == mat_of.get(shot.get("ref") or "")]
             dims = [dict(d) for d in shot.get("dims") or []]
-            detail = shot.get("detail") or {}
-            thin = detail if detail.get("label") == "thickness" else next((d for d in dims if d.get("label") == "thickness"), None)
-            thick = f" · {T['thk']} {num(float(thin.get('value') or 0))} {T['mm']}" if thin else ""
-            mat_name = (f"{mat_ref} · {mat['name']}" if mat else (mat_ref or "")) + thick
-            estimated = bool(row.get("verify")) or (mat_ref in estimated_mats if mat_ref else False)
-            line_y = _card_head(c, sh, box, row, lang, T, mat_name, estimated)
+            estimated = bool(row.get("verify")) or any(m["ref"] in estimated_mats for m in here)
+            # the materials are in the panel: the name line keeps its place (the drawing its size)
+            line_y = _card_head(c, sh, box, row, lang, T, "", estimated)
+            if not estimated:
+                line_y -= 14
             img = images.get(shot.get("url") or "")
             if not img:
                 continue
             x, y, w, h = box
             px = (int(shot.get("width") or 1), int(shot.get("height") or 1))
-            ib = _image_box((x + 2, y + 2, w - 4, line_y - y - 2), px, 0)
+            area = (x + 2, y + 2, w - 4, line_y - y - 2)
+            ib = _image_box(area, px, 0)
+            blocks, used, hidden = _panel_blocks(here, row, T, area[3] - 2 * PANEL_PAD)
+            panel, region, ib, inside = _place_panel(area, ib, px, img, used, rtl) if blocks else (None, area, ib, False)
+            c.saveState()
+            clip = c.beginPath()
+            clip.rect(*area)
+            c.clipPath(clip, stroke=0, fill=0)
             c.drawImage(ImageReader(io.BytesIO(img)), ib[0], ib[1], ib[2], ib[3], mask="auto")
-            lay = layout_view(dims, (x + 1, y + 1, w - 2, line_y - y - 1), ib, px, img, T, text_pt=13, roomy=True)
+            c.restoreState()
+            keep_out = [rect(panel[0], panel[1], panel[0] + panel[2], panel[1] + panel[3]).buffer(3)] if panel and inside else None
+            lay = layout_view(dims, (region[0] - 1, region[1] - 1, region[2] + 2, region[3] + 1), ib, px, img, T, keep_out, text_pt=13, roomy=True)
             draw_dims(c, lay, rtl)
+            if panel:
+                draw_material_panel(c, sh, panel, blocks, hidden, textures or {}, T)
+            cards.append({"ref": row.get("ref"), "box": box, "image": ib, "panel": panel, "materials": [b["g"]["ref"] for b in blocks], "hidden": hidden,
+                          "placed": lay.placed, "callouts": lay.callouts})
         foot = (MARGIN, MARGIN, PW - 2 * MARGIN, 14)
         sh.text(foot, 0, MARGIN + 2, T["piece_foot"], 7.2, color=MUTED, width=PW - 2 * MARGIN - 70)
         c.showPage()
@@ -816,7 +1001,9 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
         edit = chosen.get(pid) or {}
         m = edit.get("material") or {}
         if m.get("kind"):
-            key = repr((m.get("kind"), m.get("name"), m.get("wood_type"), m.get("thickness_mm"), (m.get("finish") or {}).get("name"), m.get("color_name"), edit.get("color"), edit.get("mapUrl")))
+            paint = m.get("paint") or {}
+            key = repr((m.get("kind"), m.get("name"), m.get("wood_type"), m.get("thickness_mm"), (m.get("finish") or {}).get("name"), m.get("color_name"), edit.get("color"), edit.get("mapUrl"),
+                        paint.get("name"), paint.get("color")))
             g = next((x for x in groups if x["key"] == key), None)
             if not g:
                 g = {"key": key, "source": "chosen", "material": m, "kind": m["kind"], "color": _hex(edit.get("color")), "texture": edit.get("mapUrl"), "refs": []}
@@ -846,31 +1033,81 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
                 g["refs"].append(row["ref"])
             of_row.setdefault(row["ref"], g["key"])
     out = [g for g in groups if g["refs"]]
+    coded = lambda h: f"{colour_name(h, lang)} {h}" if h else ""  # noqa: E731
+    named = lambda name, h: f"{name} {h}".strip() if name else coded(h)  # the customer's own colour word, else ours  # noqa: E731
     for i, g in enumerate(out):
         g["ref"] = f"M{i + 1}"
         # a textured finish (wood, fabric) is its texture: its base colour (white under the texture) is never named
-        swatch = f"{colour_name(g['color'], lang)} {g['color']}" if g.get("color") and not g.get("texture") else ""
+        swatch = coded(g["color"]) if g.get("color") and not g.get("texture") else ""
+        # `facts`: what the component cards print beside each drawing, one labelled line each (board, thickness,
+        # surface, paint, colour, sheen); `wood`: the built-in wood map of a visible, unpainted wood or finish.
+        facts: list[tuple[str, str]] = []
+        g["wood"] = None
         if g["source"] == "chosen":
             m, kind = g["material"], g["kind"]
+            paint = m.get("paint") if kind == "wood" else (m if kind == "paint" else None)
+            paint = paint or {}
+            paint_hex = _hex(paint.get("color")) or (g["color"] if paint else None)
+            paint_text = " · ".join(x for x in (paint.get("name"), paint.get("color_name")) if x)
             if kind == "wood":
                 body, finish = _type_text(m, lang)
                 wtype = m.get("wood_type") or ""
                 if ar and body and wtype in WOOD_TYPES["ar"] and not re.search(r"[؀-ۿ]", m.get("name") or "x"):
                     body = WOOD_TYPES["ar"][wtype]  # a Latin trade name beside Arabic would read out of order
+                g["title"] = body or finish or T["unknown_type"]
                 g["name"] = (body or T["unknown_type"]) + (f" — {num(float(m['thickness_mm']))} {T['mm']}" if m.get("thickness_mm") else "")
-                g["detail"] = " · ".join(x for x in ((f"{T['surface']}: {finish}" if finish else ""), m.get("color_name") or "", swatch) if x)
+                g["detail"] = " · ".join(x for x in ((f"{T['surface']}: {finish}" if finish else ""), (f"{T['paint']}: {paint_text}" if paint_text else ""),
+                                                     m.get("color_name") or "", swatch) if x)
+                facts.append((T["m_board"], body or T["m_unset"]))
+                if m.get("thickness_mm"):
+                    g["thickness_mm"] = float(m["thickness_mm"])
+                if finish:
+                    facts.append((T["surface"], finish))
+                if paint:
+                    facts.append((T["paint"], paint.get("name") or T["m_unset"]))
+                    if paint_hex or paint.get("color_name"):
+                        facts.append((T["m_colour"], named(paint.get("color_name"), paint_hex)))
+                else:
+                    if m.get("color_name") or swatch:
+                        facts.append((T["m_colour"], named(m.get("color_name"), g["color"] if swatch else None)))
+                    surface = (m.get("finish") or {}).get("wood_type") or wtype
+                    g["wood"] = surface if surface in WOOD_TYPES["en"] else None
             else:
-                g["name"] = m.get("name") or T["unknown_type"]
+                g["name"] = g["title"] = m.get("name") or T["unknown_type"]
                 category = T.get({"paint": "paint", "fabric": "fabric", "leather": "fabric", "glass": "glass", "mirror": "glass", "metal": "metal"}.get(kind, ""), "")
                 g["detail"] = " · ".join(x for x in (category, m.get("color_name") or "", swatch) if x)
+                if kind == "paint":
+                    facts += [(T["m_board"], T["m_unset"]), (T["paint"], paint.get("name") or g["title"])]
+                    if paint_hex or paint.get("color_name"):
+                        facts.append((T["m_colour"], named(paint.get("color_name"), paint_hex)))
+                else:
+                    facts.append((T["m_material"], " · ".join(x for x in (category, m.get("name") or "") if x) or T["unknown_type"]))
+                    if m.get("color_name") or swatch:
+                        facts.append((T["m_colour"], named(m.get("color_name"), g["color"] if swatch else None)))
+                if m.get("thickness_mm"):
+                    g["thickness_mm"] = float(m["thickness_mm"])
+            if paint_hex:
+                g["color"] = paint_hex
+            if paint:
+                g["texture"] = None  # an opaque paint is what is seen, never the map under it
         elif g["source"] == "model":
             name = CLASS[g["cls"]][0 if ar else 1]
-            g["name"] = name  # said to be estimated on its own line (the tag), never mixed into the name
+            g["name"] = g["title"] = name  # said to be estimated on its own line (the tag), never mixed into the name
             board = "" if g["cls"] in ("mirror", "glass", "metal", "fabric", "leather") else T["board_tbd"]
             g["detail"] = " · ".join(x for x in (board, FINISH[g["finish"]][0 if ar else 1] if g.get("finish") else "", swatch) if x)
+            facts.append((T["m_material"], name))
+            if board:
+                facts.append((T["m_board"], T["m_unset"]))
+            if g.get("finish"):
+                facts.append((T["m_sheen"], FINISH[g["finish"]][0 if ar else 1]))
+            if swatch:
+                facts.append((T["m_colour"], swatch))
         else:
-            g["name"] = T["unknown_type"]
+            g["name"] = g["title"] = T["unknown_type"]
             g["detail"] = swatch
+            if swatch:
+                facts.append((T["m_colour"], swatch))
+        g["facts"] = facts
     by_key = {g["key"]: g["ref"] for g in out}
     return out, {ref: by_key[key] for ref, key in of_row.items()}
 
@@ -1170,9 +1407,17 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     # A simple piece stays on one page. Complex furniture, and a medium piece with more than four parts to cut,
     # gets component drawings instead of crowding those sizes onto the assembly. When the capture rendered each
     # piece in place on the model, those pictures are the component pages (about four per page).
-    shots = [c for c in (wo.get("components") or []) if images.get(c.get("url") or "")]
+    # A capture that draws components in place never falls back to generic diagrams: every cut piece needs its picture.
     cut = manufacturing_rows(schedule)
-    draw_pieces = not shots and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
+    contextual = bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION)
+    shots: list[dict[str, Any]] = []
+    if contextual:
+        by_ref = {c.get("ref"): c for c in wo.get("components") or []}
+        missing = [r.get("ref") for r in cut if not images.get((by_ref.get(r.get("ref")) or {}).get("url") or "")]
+        if missing:
+            raise MissingDrawings(missing)
+        shots = [by_ref[r.get("ref")] for r in cut]
+    draw_pieces = not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
     page_pieces = cut if draw_pieces else []
     total_pages = 1 + (math.ceil(len(shots) / 4) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
     made_refs = {r.get("ref") for r in (page_pieces or cut)}
@@ -1347,20 +1592,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         tops[col] -= heights[i]
         width = col_w - SW - 6
         name, detail, refs = mat_lines(g, width, lines)
-        sx = sh.xbox(region, 0, SW)
-        tex = textures.get(g.get("texture") or "")
-        if tex:
-            c.drawImage(ImageReader(io.BytesIO(tex)), sx, top - SW, SW, SW)
-        else:
-            c.setFillColor(HexColor(g.get("color") or "#D7DCE2"))
-            c.rect(sx, top - SW, SW, SW, stroke=0, fill=1)
-            if g.get("cls") in ("mirror", "glass") or g.get("kind") in ("glass", "mirror"):
-                c.setStrokeColor(WHITE)
-                c.setLineWidth(1.4)
-                c.line(sx + 4, top - 3, sx + 11, top - SW + 3)
-        c.setStrokeColor(LINE)
-        c.setLineWidth(0.5)
-        c.rect(sx, top - SW, SW, SW, stroke=1, fill=0)
+        draw_swatch(c, g, textures, sh.xbox(region, 0, SW), top - SW, SW)
         y = top - MAT_PT
         # the ID on its own, then the name: mixed scripts in one string would reorder
         idw = sh.text(region, SW + 6, y, g["ref"], MAT_PT, bold=True, color=GOLD_REF)
@@ -1443,7 +1675,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     sh.log.append(gen)
     c.showPage()
     if shots:
-        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages, rtl)
+        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages, rtl, textures, report)
     elif page_pieces:
         draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages)
     c.save()
