@@ -28,8 +28,9 @@ Ask = Callable[[str, dict], Awaitable[str | None]]
 TEXTURE_PROMPT_MAX = 800  # Meshy Image to 3D texture_prompt
 SPLIT_PROMPT_MAX = 600  # Meshy Auto Split prompt
 SPLIT_MAX_PARTS = 10  # Auto Split reads 1–10 part names; more is a 400
-MAX_COMPONENTS = 30
+MAX_COMPONENTS = 80  # a wardrobe's boards, fronts, hardware, rails and lights; more are reported, never dropped silently
 MIN_IOU = 0.25  # a mesh is that component only when their front boxes overlap at least this much
+LAYOUT_VERSION = 1
 
 
 class Relation(BaseModel):
@@ -56,6 +57,8 @@ class Motion(BaseModel):
     direction: Literal["front", "back", "left", "right", "up", "down"] | None = None
     limit: float | None = None
     travel: float | None = None
+    # How far the photo shows it open (0 closed .. 1 fully open): kept as its authored position, apart from its shape.
+    openFraction: float | None = Field(default=None, ge=0, le=1)
     revealsInterior: bool = False
     confidence: float = Field(default=0.0, ge=0, le=1)
     reason: str = ""
@@ -64,6 +67,14 @@ class Motion(BaseModel):
     @classmethod
     def _none(cls, v: Any) -> Any:
         return None if v in ("none", "", None) else v
+
+    @field_validator("openFraction", mode="before")
+    @classmethod
+    def _fraction(cls, v: Any) -> float | None:
+        try:
+            return None if v is None else min(max(float(v), 0.0), 1.0)
+        except (TypeError, ValueError):
+            return None
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -89,9 +100,111 @@ class Interior(BaseModel):
 
 
 KINDS = ("carcass", "side_panel", "top_panel", "crown_trim", "base_panel", "plinth", "back_panel", "shelf", "divider", "door", "sliding_door",
-         "drawer_front", "fixed_panel", "door_frame", "mirror", "glass", "moulding", "handle", "knob", "leg", "rail", "headboard", "footboard",
-         "tabletop", "seat", "backrest", "armrest", "cushion", "other")
-GEOMETRIES = ("panel", "frame", "pane", "moulding", "trim", "turned", "profile", "organic")
+         "drawer_front", "fixed_panel", "door_frame", "mirror", "glass", "moulding", "handle", "knob", "leg", "rail", "hanging_rail", "track",
+         "led_strip", "bracket", "decorative_strip", "headboard", "footboard", "tabletop", "seat", "backrest", "armrest", "cushion", "other")
+GEOMETRIES = ("panel", "frame", "pane", "moulding", "trim", "turned", "profile", "organic", "cylinder", "curved")
+ACCESSORY_TYPES = ("hanging_rail", "track", "led_strip", "bracket", "decorative_strip", "handle", "knob", "leg", "none")
+
+
+def _unit(v: Any, default: float = 0.5) -> float:
+    try:
+        return min(max(float(v), 0.0), 1.0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _box01(v: Any) -> list[float] | None:
+    """x0, y0, x1, y1 (0..1, ordered), None when malformed or degenerate."""
+    try:
+        x0, y0, x1, y1 = (min(max(float(n), 0.0), 1.0) for n in v)
+    except (TypeError, ValueError):
+        return None
+    x0, x1 = sorted((x0, x1))
+    y0, y1 = sorted((y0, y1))
+    return [x0, y0, x1, y1] if x1 - x0 > 0.005 and y1 - y0 > 0.005 else None
+
+
+def _points(v: Any, most: int = 64) -> list[list[float]]:
+    """[u, v] points on a part's front face (0..1, origin top left), at most `most`; malformed points dropped."""
+    out = []
+    for p in v or []:
+        try:
+            out.append([min(max(float(p[0]), 0.0), 1.0), min(max(float(p[1]), 0.0), 1.0)])
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out[:most]
+
+
+class Decoration(BaseModel):
+    """One decorative feature on a part's front face, as geometry: a line, polyline, polygon, curve or arc through
+    `points` (fractions of that face, origin top left). type: groove (cut in), channel (a wide groove), raised (a strip
+    standing proud), inlay (a flush strip or region of another material), printed (a pattern on the surface only)."""
+    type: Literal["groove", "channel", "raised", "inlay", "printed"] = "groove"
+    shape: Literal["line", "polyline", "polygon", "curve", "arc"] = "line"
+    points: list[list[float]]
+    closed: bool = False
+    widthMm: float | None = Field(default=None, gt=0, le=80)
+    depthMm: float | None = Field(default=None, gt=0, le=20)
+    profile: Literal["v", "u", "square", "round", "flat"] = "square"
+    color: str | None = None
+    materialClass: str | None = None
+    confidence: float = 0.5
+    evidence: Literal["visible", "inferred"] = "visible"
+
+    @field_validator("points", mode="before")
+    @classmethod
+    def _pts(cls, v: Any) -> list[list[float]]:
+        pts = _points(v)
+        if len(pts) < 2:
+            raise ValueError("a decoration needs at least two points")
+        return pts
+
+    @field_validator("widthMm", "depthMm", mode="before")
+    @classmethod
+    def _mm(cls, v: Any) -> float | None:
+        try:
+            return None if v in (None, "", 0) else float(v)
+        except (TypeError, ValueError):
+            return None
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _c(cls, v: Any) -> float:
+        return _unit(v)
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _col(cls, v: Any) -> str | None:
+        m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(v or "").strip())
+        return f"#{m.group(1).upper()}" if m else None
+
+
+class MaterialRegion(BaseModel):
+    """An area of a part's front face in a different finish (a two-tone door): its outline (fractions of the face)."""
+    polygon: list[list[float]]
+    color: str | None = None
+    materialClass: str | None = None
+    finish: str = ""
+    confidence: float = 0.5
+
+    @field_validator("polygon", mode="before")
+    @classmethod
+    def _poly(cls, v: Any) -> list[list[float]]:
+        pts = _points(v, 32)
+        if len(pts) < 3:
+            raise ValueError("a region needs at least three points")
+        return pts
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _col(cls, v: Any) -> str | None:
+        m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(v or "").strip())
+        return f"#{m.group(1).upper()}" if m else None
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _c(cls, v: Any) -> float:
+        return _unit(v)
 
 
 def _quad(v: Any) -> list[list[float]] | None:
@@ -140,7 +253,7 @@ class Component(BaseModel):
     material: str = ""
     texture: str = ""
     role: Literal["structural", "functional", "decorative"] = "structural"
-    visibility: Literal["visible", "inferred"] = "visible"
+    visibility: Literal["visible", "partial", "inferred"] = "visible"
     # The shared material specification (services/material_spec.py): one class per part, read from the photo.
     materialClass: str = "other"
     finish: str = ""
@@ -166,11 +279,85 @@ class Component(BaseModel):
     mouldings: list[Moulding] = []
     relations: list[Relation] = []
     motion: Motion = Motion()
+    # The hierarchical reading (spec v6): the compartment a part belongs to, what an accessory is, the boards a
+    # divider / shelf ends on ([start, end]: left / bottom first), a sliding door's track (0 the front one), its
+    # decorations as geometry, areas of another finish on its face, and an LED's light colour.
+    compartment: str | None = None
+    accessoryType: str | None = None
+    endsAt: list[str | None] = []
+    track: int | None = None
+    decorations: list[Decoration] = []
+    materialRegions: list[MaterialRegion] = []
+    lightColor: str | None = None
 
     @field_validator("motion", mode="before")
     @classmethod
     def _motion(cls, v: Any) -> Any:
         return v if isinstance(v, dict) else {}
+
+    @field_validator("visibility", mode="before")
+    @classmethod
+    def _visibility(cls, v: Any) -> str:
+        v = str(v or "visible").lower()
+        return {"occluded": "partial", "hidden": "inferred"}.get(v, v) if v in ("visible", "partial", "inferred", "occluded", "hidden") else "visible"
+
+    @field_validator("compartment", mode="before")
+    @classmethod
+    def _compartment(cls, v: Any) -> str | None:
+        v = re.sub(r"[^a-z0-9_.]+", "_", str(v or "").lower()).strip("_")[:40]
+        return v or None
+
+    @field_validator("accessoryType", mode="before")
+    @classmethod
+    def _accessory(cls, v: Any) -> str | None:
+        v = str(v or "").strip().lower().replace(" ", "_")
+        return v if v in ACCESSORY_TYPES and v != "none" else None
+
+    @field_validator("endsAt", mode="before")
+    @classmethod
+    def _ends(cls, v: Any) -> list[str | None]:
+        out = [re.sub(r"[^a-z0-9]+", "_", str(x).lower()).strip("_")[:40] or None if x not in (None, "", "none") else None for x in (v or [])[:2]]
+        return out if any(out) else []
+
+    @field_validator("track", mode="before")
+    @classmethod
+    def _track(cls, v: Any) -> int | None:
+        if v in ("front",):
+            return 0
+        if v in ("back", "rear"):
+            return 1
+        try:
+            return int(v) if v is not None and 0 <= int(v) <= 3 else None
+        except (TypeError, ValueError):
+            return None
+
+    @field_validator("decorations", mode="before")
+    @classmethod
+    def _decorations(cls, v: Any) -> list[Any]:
+        out = []
+        for d in v or []:
+            try:
+                out.append(Decoration.model_validate(d))
+            except (ValueError, TypeError):
+                continue
+        return out[:24]
+
+    @field_validator("materialRegions", mode="before")
+    @classmethod
+    def _regions(cls, v: Any) -> list[Any]:
+        out = []
+        for r in v or []:
+            try:
+                out.append(MaterialRegion.model_validate(r))
+            except (ValueError, TypeError):
+                continue
+        return out[:8]
+
+    @field_validator("lightColor", mode="before")
+    @classmethod
+    def _light(cls, v: Any) -> str | None:
+        m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(v or "").strip())
+        return f"#{m.group(1).upper()}" if m else None
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -236,13 +423,7 @@ class Component(BaseModel):
     @field_validator("box", mode="before")
     @classmethod
     def _box(cls, v: Any) -> list[float] | None:
-        try:
-            x0, y0, x1, y1 = (min(max(float(n), 0.0), 1.0) for n in v)
-        except (TypeError, ValueError):
-            return None
-        x0, x1 = sorted((x0, x1))
-        y0, y1 = sorted((y0, y1))
-        return [x0, y0, x1, y1] if x1 - x0 > 0.005 and y1 - y0 > 0.005 else None
+        return _box01(v)
 
 
 class Exclusion(BaseModel):
@@ -285,6 +466,84 @@ DESIGN_SCHEMA = {
 }
 
 
+class Compartment(BaseModel):
+    """One space of the piece as the photo shows it: a section (between full-height partitions) or a compartment
+    inside one, nested by `parent`. Its box (fractions of the object's box), the components bounding it, what it
+    holds, whether a front closes it, and whether its boundaries are seen or inferred."""
+    id: str
+    parent: str | None = None
+    box: list[float] | None = None
+    kind: Literal["section", "hanging", "shelving", "drawers", "open", "closed", "cubby", "mixed", "other"] = "other"
+    boundaries: dict[str, str | None] = {}
+    contents: list[str] = []
+    coveredBy: list[str] = []
+    evidence: Literal["visible", "partial", "inferred"] = "visible"
+    confidence: float = 0.5
+
+    @field_validator("id", "parent", mode="before")
+    @classmethod
+    def _ids(cls, v: Any) -> str | None:
+        v = re.sub(r"[^a-z0-9_.]+", "_", str(v or "").lower()).strip("_")[:40]
+        return v or None
+
+    @field_validator("box", mode="before")
+    @classmethod
+    def _box(cls, v: Any) -> list[float] | None:
+        return _box01(v) if v else None
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _kind(cls, v: Any) -> str:
+        v = str(v or "other").lower()
+        return v if v in ("section", "hanging", "shelving", "drawers", "open", "closed", "cubby", "mixed") else "other"
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def _evidence(cls, v: Any) -> str:
+        v = str(v or "visible").lower()
+        return v if v in ("visible", "partial", "inferred") else "visible"
+
+    @field_validator("boundaries", mode="before")
+    @classmethod
+    def _bounds(cls, v: Any) -> dict[str, str | None]:
+        return {k: (str(x) if x else None) for k, x in (v or {}).items() if k in ("left", "right", "top", "bottom")} if isinstance(v, dict) else {}
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _c(cls, v: Any) -> float:
+        return _unit(v)
+
+
+class HiddenRegion(BaseModel):
+    """A part of the piece the photo cannot show (behind a closed door): recorded, never filled with an invented layout."""
+    box: list[float] | None = None
+    coveredBy: str | None = None
+    reason: str = ""
+
+    @field_validator("box", mode="before")
+    @classmethod
+    def _box(cls, v: Any) -> list[float] | None:
+        return _box01(v) if v else None
+
+
+class Layout(BaseModel):
+    version: int = LAYOUT_VERSION
+    compartments: list[Compartment] = []
+    hiddenRegions: list[HiddenRegion] = []
+
+    @field_validator("compartments", "hiddenRegions", mode="before")
+    @classmethod
+    def _items(cls, v: Any, info) -> list[Any]:
+        model = Compartment if info.field_name == "compartments" else HiddenRegion
+        out = []
+        for x in v or []:
+            try:
+                out.append(model.model_validate(x))
+            except (ValueError, TypeError):
+                continue
+        return out[:60]
+
+
 class MeshAnalysis(BaseModel):
     objectType: str = Field(min_length=1, max_length=80)
     # The object's whole front face in the image (four corners, image fractions) and the camera's side angle in
@@ -300,6 +559,13 @@ class MeshAnalysis(BaseModel):
     movable: bool = False  # the object has parts a person opens, slides or folds
     bodyId: str = ""  # the main structural body (the stationary part everything is attached to)
     interior: Interior = Interior()
+    layout: Layout = Layout()
+    truncated: int = 0  # components beyond MAX_COMPONENTS the reading listed (reported, not built)
+
+    @field_validator("layout", mode="before")
+    @classmethod
+    def _layout(cls, v: Any) -> Any:
+        return v if isinstance(v, dict) else {}
 
     @field_validator("frontQuad", mode="before")
     @classmethod
@@ -340,6 +606,38 @@ class MeshAnalysis(BaseModel):
 
 
 from app.services.material_spec import CLASSES as MATERIAL_CLASSES  # noqa: E402
+
+DECORATION_SCHEMA = {"type": "object", "properties": {
+    "type": {"type": "string", "enum": ["groove", "channel", "raised", "inlay", "printed"], "description": "groove / channel: cut into the face; raised: a strip standing proud; inlay: flush, another material; printed: surface pattern only"},
+    "shape": {"type": "string", "enum": ["line", "polyline", "polygon", "curve", "arc"]},
+    "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+               "description": "[u, v] points ON THIS PART'S FRONT FACE (0..1 of its width and height, origin its top-left corner): a line's two ends, a polyline's / polygon's corners in order, points along a curve, an arc's start, middle and end"},
+    "closed": {"type": "boolean"},
+    "widthMm": {"type": ["number", "null"], "description": "Estimated width of the groove or strip in millimetres"},
+    "depthMm": {"type": ["number", "null"], "description": "Estimated depth (grooves) or height (raised strips) in millimetres"},
+    "profile": {"type": "string", "enum": ["v", "u", "square", "round", "flat"]},
+    "color": {"type": ["string", "null"], "description": "Inlays, raised strips of another material, printed patterns: #RRGGBB"},
+    "materialClass": {"type": ["string", "null"]},
+    "confidence": {"type": "number"},
+    "evidence": {"type": "string", "enum": ["visible", "inferred"]}},
+    "required": ["type", "shape", "points", "confidence"]}
+
+LAYOUT_SCHEMA = {"type": "object", "description": "The piece's spaces as a hierarchy, outside in", "properties": {
+    "compartments": {"type": "array", "items": {"type": "object", "properties": {
+        "id": {"type": "string", "description": "Stable path-like id: section_1, section_1.top, section_1.c2…"},
+        "parent": {"type": ["string", "null"], "description": "The enclosing section / compartment's id; null for a top-level section"},
+        "box": {"type": ["array", "null"], "items": {"type": "number"}, "description": "x0, y0, x1, y1 as fractions of the whole object's box"},
+        "kind": {"type": "string", "enum": ["section", "hanging", "shelving", "drawers", "open", "closed", "cubby", "mixed", "other"]},
+        "boundaries": {"type": "object", "properties": {k: {"type": ["string", "null"]} for k in ("left", "right", "top", "bottom")},
+                       "description": "The component ids bounding it on each side"},
+        "contents": {"type": "array", "items": {"type": "string"}, "description": "Component ids inside it (drawers, rails, lights)"},
+        "coveredBy": {"type": "array", "items": {"type": "string"}, "description": "The doors in front of it when they are shut"},
+        "evidence": {"type": "string", "enum": ["visible", "partial", "inferred"]},
+        "confidence": {"type": "number"}}, "required": ["id", "parent", "box", "kind", "evidence", "confidence"]}},
+    "hiddenRegions": {"type": "array", "items": {"type": "object", "properties": {
+        "box": {"type": ["array", "null"], "items": {"type": "number"}}, "coveredBy": {"type": ["string", "null"]}, "reason": {"type": "string"}},
+        "required": ["box", "reason"]}, "description": "Parts of the inside the photo cannot show (behind a shut door): never invent their layout"}},
+    "required": ["compartments", "hiddenRegions"]}
 
 _COMPONENT_SCHEMA = {
     "type": "object",
@@ -407,6 +705,18 @@ _COMPONENT_SCHEMA = {
                 "required": ["type", "target"],
             },
         },
+        "compartment": {"type": ["string", "null"], "description": "The id of the layout compartment this part is in (drawers, rails, shelves, lights)"},
+        "accessoryType": {"type": "string", "enum": list(ACCESSORY_TYPES), "description": "Accessories only: hanging_rail, track (a sliding door's), led_strip, bracket, decorative_strip…"},
+        "endsAt": {"type": "array", "items": {"type": ["string", "null"]},
+                   "description": "Dividers and shelves: the ids of the boards its two ends meet, [bottom, top] for a divider, [left, right] for a shelf (a side, the base, the top, a shelf, a divider); null for an end you cannot see"},
+        "track": {"type": ["integer", "null"], "description": "Sliding doors: the track it runs on, 0 = the front one, 1 = behind it"},
+        "lightColor": {"type": ["string", "null"], "description": "LED strips: the light's colour as #RRGGBB"},
+        "decorations": {"type": "array", "items": DECORATION_SCHEMA,
+                        "description": "Every decorative line, groove, strip, inlay or pattern on its front face, as geometry in that face's own coordinates"},
+        "materialRegions": {"type": "array", "items": {"type": "object", "properties": {
+            "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[u, v] corners on this part's front face (0..1, origin top left)"},
+            "color": {"type": ["string", "null"]}, "materialClass": {"type": ["string", "null"]}, "finish": {"type": "string"}, "confidence": {"type": "number"}},
+            "required": ["polygon", "confidence"]}, "description": "Areas of this face in a DIFFERENT finish from the rest (two-tone panels)"},
     },
     "required": ["id", "name", "nameAr", "shape", "position", "box", "dimensions", "color", "material", "materialClass", "finish", "texture", "role", "visibility", "separateMesh", "relations", "motion", "confidence"],
 }
@@ -423,6 +733,7 @@ SCHEMA = {
                       "description": "The whole object's FRONT face corners in the image (fractions): top-left, top-right, bottom-right, bottom-left"},
         "viewYaw": {"type": "number", "description": "Camera angle in degrees: 0 straight on, positive when the object's right side is visible"},
         "design": DESIGN_SCHEMA,
+        "layout": LAYOUT_SCHEMA,
         "exclusions": {"type": "array", "items": {"type": "object", "properties": {
             "kind": {"type": "string", "enum": ["reflection", "shadow", "background", "object", "highlight"]},
             "quad": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}}, "required": ["kind", "quad"]},
@@ -499,7 +810,10 @@ def parse(text: str | None) -> MeshAnalysis | None:
         return None
     try:
         raw = json.loads(text)
-        raw["components"] = [c for c in (raw.get("components") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()][:MAX_COMPONENTS]
+        listed = [c for c in (raw.get("components") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]
+        raw["components"], raw["truncated"] = listed[:MAX_COMPONENTS], max(len(listed) - MAX_COMPONENTS, 0)
+        if raw["truncated"]:
+            logger.warning("Mesh analysis listed %d components; the first %d are used", len(listed), MAX_COMPONENTS)
         analysis = MeshAnalysis.model_validate(raw)
     except (ValueError, TypeError, AttributeError, ValidationError) as exc:
         logger.warning("Mesh analysis returned invalid JSON: %s", str(exc)[:300])
@@ -512,6 +826,10 @@ def parse(text: str | None) -> MeshAnalysis | None:
     ids = {c.id for c in analysis.components}
     for c in analysis.components:
         c.relations = [r for r in c.relations if r.target in ids and r.target != c.id]
+        c.endsAt = [x if x in ids and x != c.id else None for x in c.endsAt] if c.endsAt else []
+    for comp in analysis.layout.compartments:
+        comp.contents = [x for x in comp.contents if x in ids]
+        comp.coveredBy = [x for x in comp.coveredBy if x in ids]
     return analysis
 
 

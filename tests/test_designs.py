@@ -127,7 +127,7 @@ def test_item_design_keeps_the_catalogue_original_and_versions_its_edits(env):
     edits = {
         "dimensions": {"width": 2.0, "height": 1.1, "depth": 2.1},
         "components": v1["components"],
-        "material_edits": {"headboard": {"mapUrl": f"{FILES}/{VENDOR}/paints/pattern.png", "color": "#ffffff", "tile": 0.25, "mapping": "box"}},
+        "material_edits": {"headboard": {"mapUrl": f"{FILES}/{VENDOR}/paints/pattern.png", "color": "#ffffff", "tile": 0.25, "fit": "tile", "mapping": "box"}},
     }
     token = str(uuid.uuid4())
     body = {"item": edits, "glb_url": f"{FILES}/{ALICE}/designs/{made['id']}/model/a.glb", "thumbnail_url": f"{FILES}/{ALICE}/designs/{made['id']}/thumb.webp", "note": "Wider", "client_token": token}
@@ -142,6 +142,7 @@ def test_item_design_keeps_the_catalogue_original_and_versions_its_edits(env):
     saved = client.get(f"/api/designs/{made['id']}").json()
     assert saved["current"]["number"] == 2 and saved["current"]["data"]["item"]["source"]["model_id"] == MODEL
     assert saved["current"]["data"]["item"]["material_edits"]["headboard"]["tile"] == 0.25
+    assert saved["current"]["data"]["item"]["material_edits"]["headboard"]["fit"] == "tile"
     assert saved["thumbnail_url"].endswith("thumb.webp")
     assert [v["number"] for v in client.get(f"/api/designs/{made['id']}/versions").json()["versions"]] == [2]  # one version: the latest
 

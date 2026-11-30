@@ -63,6 +63,15 @@ async def _picture(client: httpx.AsyncClient, url: str | None) -> bytes | None:
     return response.content if response.status_code < 400 and len(response.content) <= MAX_PICTURE else None
 
 
+async def _drawing(client: httpx.AsyncClient, url: str | None, attempts: int = 2) -> bytes:
+    """A picture the work order cannot go out without (a view, a component drawing): read again once before failing."""
+    for _ in range(attempts):
+        image = await _picture(client, url)
+        if image:
+            return image
+    raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the model drawings for this work order. Try again.")
+
+
 async def _customer(client: httpx.AsyncClient, user_id: str | None) -> str | None:
     """The name of who made the request (their account's name; no email), None when it cannot be read."""
     settings = get_settings()
@@ -142,12 +151,10 @@ async def _report(task_id: UUID, request: Request, lang: Literal["ar", "en"], au
     work = meta.get("work_order") or {}
     images: dict[str, bytes] = {}
     if work:
-        # The work order's own drawings: every one must be read (a page never goes out with a view missing).
-        for v in work.get("views") or []:
-            image = await _picture(client, v.get("url"))
-            if not image:
-                raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the model drawings for this work order. Try again.")
-            images[v["url"]] = image
+        # The work order's own drawings and each component drawn in place: every one must be read (a page never
+        # goes out with a view missing, and never swaps a component's picture for a generic diagram).
+        for item in [*(work.get("views") or []), *(work.get("components") or [])]:
+            images[item["url"]] = await _drawing(client, item.get("url"))
         views = work["views"]
         render = await _picture(client, work.get("appearance_url"))
     else:
@@ -168,8 +175,13 @@ async def _report(task_id: UUID, request: Request, lang: Literal["ar", "en"], au
             textures[url] = image
     customer = await _customer(client, task.get("customer_id")) if trusted else None
     model_materials = await _model_materials(client, (design.get("source") or {}).get("model_id"))
-    pdf, _ = await run_in_threadpool(lambda: work_order.build(task, lang, views=views, images=images, appearance=picture, appearance_ai=generated, textures=textures,
-                                                              customer=customer, page_url=page_link(page, task_id), model_materials=model_materials))
+    try:
+        pdf, _ = await run_in_threadpool(lambda: work_order.build(task, lang, views=views, images=images, appearance=picture, appearance_ai=generated, textures=textures,
+                                                                  customer=customer, page_url=page_link(page, task_id), model_materials=model_materials))
+    except work_order.MissingDrawings as exc:
+        # The browser makes the drawings again from the request's saved model and sends them (ReportButton).
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "component_drawings_missing", "refs": list(exc.args[0]),
+                                                       "message": "The component drawings of this request are incomplete."}) from exc
     return Response(pdf, media_type="application/pdf", headers={
         "Content-Disposition": f'attachment; filename="sha2ty-work-order-{str(task_id)[:8]}.pdf"',
         "Cache-Control": "no-store",
@@ -186,11 +198,20 @@ async def _model_materials(client: httpx.AsyncClient, model_id: str | None) -> d
     except HTTPException:
         return {}
     doc = (rows[0].get("components") if rows else None) or {}
-    reading = {c.get("id"): c for c in (doc.get("analysis") or {}).get("components") or []}
+    if not isinstance(doc, dict):
+        return {}
+    analysis = doc.get("analysis") if isinstance(doc.get("analysis"), dict) else {}
+    reading = {c.get("id"): c for c in analysis.get("components") or [] if isinstance(c, dict) and c.get("id")}
     out: dict[str, dict[str, Any]] = {}
     for comp in doc.get("components") or []:
-        mat = comp.get("material") or {}
+        if not isinstance(comp, dict) or not comp.get("id"):
+            continue
+        # A generated GLB stores `material` as the glTF material index, not a record.
+        raw = comp.get("material")
+        mat = raw if isinstance(raw, dict) else {}
         seen = reading.get(comp.get("analysisId") or comp.get("id")) or {}
+        if not isinstance(seen, dict):
+            seen = {}
         cls = mat.get("class") or seen.get("materialClass")
         if cls in (None, "other", "generated"):
             continue

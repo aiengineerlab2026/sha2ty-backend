@@ -26,6 +26,19 @@ alter table public.user_models add column if not exists material_edits jsonb;
 alter table public.user_models add column if not exists thumbnail_url text;
 alter table public.user_models add column if not exists version integer not null default 1;
 
+-- The same form as a vendor's model (components/vendor/ModelForm.tsx): price, shape, woods, how it was made and
+-- variant photos. Private still: none of this lists the model anywhere.
+alter table public.user_models add column if not exists price numeric check (price >= 0);
+alter table public.user_models add column if not exists price_unit text not null default 'item' check (price_unit in ('item', 'm2'));
+alter table public.user_models add column if not exists shape text not null default 'straight';
+alter table public.user_models drop constraint if exists user_models_shape_check;
+alter table public.user_models add constraint user_models_shape_check check (shape in ('straight', 'l_left', 'l_right'));
+alter table public.user_models add column if not exists length2_m numeric check (length2_m > 0 and length2_m <= 50);
+alter table public.user_models add column if not exists woods uuid[] check (array_length(woods, 1) <= 100);
+alter table public.user_models add column if not exists source text check (source in ('photo', 'upload', 'none'));
+alter table public.user_models add column if not exists provider text check (provider in ('meshy', 'astra', 'sol'));
+alter table public.user_models add column if not exists variant_urls text[] not null default '{}' check (array_length(variant_urls, 1) <= 20);
+
 create index if not exists user_models_owner_idx on public.user_models (owner_id, created_at desc);
 
 alter table public.user_models enable row level security;

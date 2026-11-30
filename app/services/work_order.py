@@ -1,22 +1,24 @@
-"""The carpenter work order: ONE A4 landscape page for an implementation request (replaces the multi-page report).
+"""The carpenter work order: A4 landscape. One assembly page, and further pages of component drawings when the
+piece needs them (a simple piece stays on the one page).
 
-Layout (adaptive, planned before anything is drawn):
+Layout of the assembly page (planned before anything is drawn):
   header     logo, "Furniture Work Order", reference, the piece's name and its QUANTITY, date, deadline, place,
              customer (when the reader may see it), budget (when given)
-  drawings   the technical views the capture planned (frontend lib/designs/workOrder.ts): closed + opened for complex
-             furniture, a main view + supporting orthographic ones for simpler pieces — ~78 % of the main area
-  aside      the expected final appearance (small) and the material schedule (swatch, name, category, board
-             thickness, finish, colour, which components)
-  bottom     the component schedule (ID, name, qty per unit, total, sizes, material) and the customer's requirements;
-             a neutral footer, the request's QR link, "1 / 1"
+  drawings   the technical views the capture planned (frontend lib/designs/workOrder.ts): closed + an unobstructed
+             interior for complex furniture, a main view + supporting orthographic ones for simpler pieces.
+             Overall sizes, compartment clearances and component numbers only — cutting sizes are on the
+             component pages.
+  aside      the expected final appearance (small), materials and finishes, manufacturing notes, the customer's
+             requirements, and the request's QR link
+  footer     page number
 
-Dimensions are drawn here as vectors, from data (frontend captureViews: each measured edge's two ends on its
-picture and its true 3D value): extension lines, a dimension line with arrows, the value written parallel to the
-line (never upside down), on parallel lanes per side (parts nearest, overall outermost). Every label is a rotated
-polygon checked against every other label, dimension line, extension line, the drawing's silhouette (outside
-dimensions), the view's title and its panel's edges (shapely); one that finds no clean place becomes a numbered
-callout listed under its view (its size is in the schedule too) — never dropped, never shrunk below 7.5 pt.
-Nothing here measures a picture: every number is the capture's.
+Component pages (complex furniture, or a medium piece with more than four parts to cut): an adaptive grid of
+about four to six drawings. Each card is one manufacturing piece (a door, shelf, panel, divider, drawer box,
+leg or custom piece), identical pieces grouped with their quantity. An envelope of fused parts is not a card.
+
+Dimensions are vectors from the capture (each edge's true 3D value, never a length measured off the picture):
+extension lines, a dimension line with arrows, the value parallel to the line (never upside down). A label that
+finds no clean place on the assembly becomes the component's number. Nothing here measures a picture.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 from PIL import Image
@@ -49,16 +53,15 @@ MARGIN = 8 / 25.4 * 72  # 8 mm print-safe
 INNER = HexColor("#334155")
 DIM = HexColor("#0F2A4A")
 EXT = HexColor("#7C8DA4")
-SOFTBG = HexColor("#F6F7F9")
 TEAL = HexColor("#0E7C66")
 GOLD_REF = HexColor("#9A5B00")
 
-DIM_PT = 8.0  # dimension text (priority 1–2)
-DIM_MIN_PT = 7.5  # the smallest it is ever drawn (priority 3)
-ARROW = 4.2  # arrow head length, pt
-GAP = 2.2  # extension line gap from the model, pt
-LANE = 12.5  # lane spacing, pt (a label's height + air)
-FIRST_LANE = 10.0  # first lane's distance from the measured edge, pt
+DIM_PT = 11.0  # dimension text, large enough to read on a printed A4
+DIM_MIN_PT = 9.5  # the smallest it is ever drawn (a repeated detail)
+ARROW = 5.4  # arrow head length, pt
+GAP = 2.6  # extension line gap from the model, pt
+LANE = 16.0  # lane spacing, pt (a label's height + air)
+FIRST_LANE = 13.0  # first lane's distance from the measured edge, pt
 CELL = 3.0  # silhouette grid, pt
 CALLOUT_R = 7.2  # a component ID's circle (P12 at 6 pt)
 
@@ -70,8 +73,11 @@ L: dict[str, dict[str, str]] = {
         "materials": "Materials and finishes", "schedule": "Component schedule", "id": "ID", "part": "Component", "per": "Per unit",
         "total": "Total", "sizes": "Dimensions", "mat": "Mat.", "requirements": "Customer requirements", "none": "No additional requirements.",
         "more_rows": "+{n} more components in the full schedule (scan the code)", "continued": "… continued in the full request (scan the code)",
-        "verify": "Verify before fabrication", "envelope": "overall", "footer": "Dimensions are derived from the design and should be verified before cutting and fabrication.",
+        "verify": "Verify before fabrication", "envelope": "overall", "footer": "Sizes are drawn on the views. Every component measurement is in the linked request.",
         "scan": "Full request, 3D model and all measurements", "page": "1 / 1", "generated": "Generated", "added": "added",
+        "pieces": "Component drawings", "est_size": "Estimated size", "enlarged": "enlarged", "qty_n": "Qty: {n}",
+        "assembly_foot": "Overall sizes and compartments are on this page. Each component is drawn on the following pages.",
+        "piece_foot": "Estimated sizes are marked before cutting. Identical components share one drawing and their quantity.",
         "w": "W", "h": "H", "d": "D", "seat": "Seat height", "clear": "clear", "thk": "Thk.", "rod": "Rod", "L": "L", "dia": "Ø",
         "board": "Board", "solid": "Solid wood", "paint": "Paint", "fabric": "Upholstery fabric", "glass": "Glass / mirror", "metal": "Metal",
         "original": "As designed (model finish)", "callouts": "Not drawn for space:", "est": "estimated", "set": "set",
@@ -85,6 +91,8 @@ L: dict[str, dict[str, str]] = {
         "sp_plinth": "Plinth height", "sp_back_panel": "Back panel", "sp_shelves": "Shelves", "sp_edge_banding": "Edge banding",
         "sp_compartment": "Clear space {n}: W {w}{h} cm", "sp_open_clearance": "Door opening clearance: {total} cm (+{more} cm)",
         "sp_drawer_clearance": "Drawer pull-out clearance: {total} cm (+{more} cm)", "hinges_on": "Hinges on the {side}",
+        "m_board": "Board", "m_material": "Material", "m_colour": "Colour", "m_sheen": "Sheen", "m_thick": "Thickness", "m_unset": "Not specified",
+        "m_drawn": "drawn {mm} mm", "est_photo": "Estimated from the photo", "m_more": "+{n} more materials",
     },
     "ar": {
         "title": "طلب تنفيذ أثاث", "ref": "مرجع", "qty": "الكمية", "pcs": "قطعة", "date": "التاريخ", "deadline": "التسليم قبل",
@@ -93,8 +101,11 @@ L: dict[str, dict[str, str]] = {
         "materials": "الخامات والتشطيبات", "schedule": "جدول المكونات", "id": "الرقم", "part": "المكون", "per": "للقطعة",
         "total": "الإجمالي", "sizes": "المقاسات", "mat": "الخامة", "requirements": "طلبات العميل", "none": "لا توجد طلبات إضافية.",
         "more_rows": "+{n} مكونات أخرى في الجدول الكامل (امسح الكود)", "continued": "… التكملة في الطلب الكامل (امسح الكود)",
-        "verify": "يُراجع قبل التنفيذ", "envelope": "مقاس كلي", "footer": "المقاسات مستخرجة من التصميم، وتُراجع قبل القص والتنفيذ.",
+        "verify": "يُراجع قبل التنفيذ", "envelope": "مقاس كلي", "footer": "المقاسات مرسومة على المناظر. مقاس كل مكون في الطلب المرتبط.",
         "scan": "الطلب كاملاً والنموذج ثلاثي الأبعاد وكل المقاسات", "page": "1 / 1", "generated": "أُنشئ", "added": "مضاف",
+        "pieces": "رسومات القطع", "est_size": "مقاس تقديري", "enlarged": "مكبّر", "qty_n": "العدد: {n}",
+        "assembly_foot": "المقاسات الخارجية والفراغات على هذه الصفحة، ورسومات القطع في الصفحات التالية.",
+        "piece_foot": "المقاس التقديري موضّح قبل القص. القطع المتطابقة رسم واحد بعددها.",
         "w": "عرض", "h": "ارتفاع", "d": "عمق", "seat": "ارتفاع المقعد", "clear": "صافي", "thk": "سُمك", "rod": "ماسورة", "L": "طول", "dia": "قطر",
         "board": "ألواح", "solid": "خشب طبيعي", "paint": "دهان", "fabric": "قماش تنجيد", "glass": "زجاج / مرآة", "metal": "معدن",
         "original": "كما في التصميم", "callouts": "غير مرسوم لضيق المساحة:", "est": "تقديري", "set": "طقم",
@@ -108,6 +119,8 @@ L: dict[str, dict[str, str]] = {
         "sp_plinth": "ارتفاع الوزرة", "sp_back_panel": "لوح الظهر", "sp_shelves": "رفوف", "sp_edge_banding": "شريط الحواف",
         "sp_compartment": "صافي الفراغ {n}: عرض {w}{h} سم", "sp_open_clearance": "المساحة المطلوبة لفتح الباب: {total} سم (+{more} سم)",
         "sp_drawer_clearance": "المساحة المطلوبة لسحب الدرج: {total} سم (+{more} سم)", "hinges_on": "مفصلات على {side}",
+        "m_board": "اللوح", "m_material": "الخامة", "m_colour": "اللون", "m_sheen": "اللمعة", "m_thick": "السُمك", "m_unset": "غير محدد",
+        "m_drawn": "بالرسم {mm} مم", "est_photo": "تقديري من الصورة", "m_more": "+{n} خامات أخرى",
     },
 }
 
@@ -197,9 +210,10 @@ class DimLayout:
     """Places a view's dimensions inside its panel (see the module notes). `place_all` returns the placed ones and the
     callouts for those that found no clean place."""
 
-    def __init__(self, panel: tuple[float, float, float, float], silhouette: Silhouette, blocks: list[Polygon] | None = None):
+    def __init__(self, panel: tuple[float, float, float, float], silhouette: Silhouette, blocks: list[Polygon] | None = None, roomy: bool = False):
         x, y, w, h = panel
         self.panel = rect(x, y, x + w, y + h).buffer(-1.0)
+        self.roomy = roomy
         self.sil = silhouette
         self.labels: list[Polygon] = list(blocks or [])
         self.lines: list[LineString] = []
@@ -210,7 +224,7 @@ class DimLayout:
     def _free(self, label: Polygon, line: LineString, exts: list[LineString], outside: bool, chain_lines: list[LineString]) -> bool:
         if not self.panel.contains(label) or not self.panel.contains(line):
             return False
-        grown = label.buffer(1.2)
+        grown = label.buffer(5.0 if self.roomy else 1.2)
         if any(grown.intersects(o) for o in self.labels):
             return False
         if any(label.intersects(l) for l in self.lines) or any(line.intersects(o) for o in self.labels):
@@ -240,8 +254,11 @@ class DimLayout:
             pb = (b[0] + nn[0] * off, b[1] + nn[1] * off)
             short = length < tw + 2 * ARROW + 4
             mid = ((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2)
-            centres = [mid] if not short else [(pb[0] + u[0] * (tw / 2 + ARROW + 3), pb[1] + u[1] * (tw / 2 + ARROW + 3)), (pa[0] - u[0] * (tw / 2 + ARROW + 3), pa[1] - u[1] * (tw / 2 + ARROW + 3)),
-                                             (mid[0] + nn[0] * (th / 2 + 1.5), mid[1] + nn[1] * (th / 2 + 1.5))]
+            # A short edge cannot carry its text. On a component card the text sits beside the edge, clear of the
+            # neighbouring size; elsewhere it runs on past the arrow.
+            beside = [(mid[0] + nn[0] * (th / 2 + 8), mid[1] + nn[1] * (th / 2 + 8)), (mid[0] - nn[0] * (th / 2 + 8), mid[1] - nn[1] * (th / 2 + 8))]
+            past = [(pb[0] + u[0] * (tw / 2 + ARROW + 3), pb[1] + u[1] * (tw / 2 + ARROW + 3)), (pa[0] - u[0] * (tw / 2 + ARROW + 3), pa[1] - u[1] * (tw / 2 + ARROW + 3))]
+            centres = [mid] if not short else (beside + past if self.roomy else past + [(mid[0] + nn[0] * (th / 2 + 1.5), mid[1] + nn[1] * (th / 2 + 1.5))])
             for c in centres:
                 label = label_poly(c[0], c[1], tw, th, angle)
                 tail = ARROW + 3 if short else 0
@@ -305,11 +322,11 @@ def dim_key(d: dict[str, Any]) -> str:
 
 
 def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, float], image_box: tuple[float, float, float, float], px: tuple[int, int],
-                image: bytes | None, T: dict[str, str], blocks: list[Polygon] | None = None, shown: set[str] | None = None) -> DimLayout:
+                image: bytes | None, T: dict[str, str], blocks: list[Polygon] | None = None, shown: set[str] | None = None, text_pt: float = DIM_PT, roomy: bool = False) -> DimLayout:
     """Every dimension of one view placed (or a callout), in order: priority, then lane rank, then the longest."""
     ix, iy, iw, ih = image_box
     s = iw / px[0]
-    lay = DimLayout(panel, Silhouette(image, ix, iy, iw, ih), blocks)
+    lay = DimLayout(panel, Silhouette(image, ix, iy, iw, ih), blocks, roomy)
     for d in dims:
         d["_a"] = (ix + d["a"][0] * s, iy + ih - d["a"][1] * s)
         d["_b"] = (ix + d["b"][0] * s, iy + ih - d["b"][1] * s)
@@ -324,7 +341,7 @@ def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, fl
     shared = {d.get("chain") for d in dims if d.get("placement") == "outside" and d.get("rank", 0) < 9}
     for d in order:
         text = dim_text(d, T)
-        size = DIM_MIN_PT if d.get("priority") == 3 else DIM_PT
+        size = DIM_MIN_PT if d.get("priority") == 3 else text_pt
         chain = d.get("chain", "inside")
         start = 0 if d.get("placement") == "inside" else (1 if chain in shared else 0) if d.get("rank", 0) >= 9 else 0
         named = f"{d['ref']} {T.get(LABEL_WORD.get(d.get('label') or '', ''), '')} {text}".replace("  ", " ") if d.get("ref") else text
@@ -349,39 +366,568 @@ def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, fl
     return lay
 
 
+def _marker(d: dict[str, Any]) -> bool:
+    return bool(d.get("marker") or str(d.get("id") or "").startswith("marker:"))
+
+
+def _essential(d: dict[str, Any]) -> bool:
+    """Overall sizes, compartment clearances, seat height and a hanging-rod height. Cutting sizes are not these."""
+    i = str(d.get("id") or "")
+    lab = str(d.get("label") or "")
+    return i.startswith("overall") or lab.startswith("compartment") or lab == "seat_height" or i.endswith(":rod")
+
+
+def split_assembly_dims(dims: list[dict[str, Any]], keep_parts: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(dimension lines, component-number badges). A simple piece keeps its few part sizes on the assembly.
+    Anything else keeps only the essential lines; each manufacturing component becomes one number."""
+    essential, rest = [], []
+    for d in dims:
+        (essential if _essential(d) and not _marker(d) else rest).append(d)
+    if keep_parts:
+        return essential + [d for d in rest if not _marker(d)], [d for d in rest if _marker(d)]
+    badges: dict[str, dict[str, Any]] = {}
+    for d in rest:
+        ref = d.get("ref")
+        if ref and ref not in badges:
+            badges[ref] = d
+    return essential, list(badges.values())
+
+
+CONTEXT_VERSION = 15  # captures from this version on draw every cut component in place (frontend WORK_ORDER_VERSION)
+
+
+class MissingDrawings(ValueError):
+    """A capture that should draw each component in place lacks some of those pictures (refs in `args[0]`)."""
+
+
+def manufacturing_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pieces a workshop cuts or makes. Not hardware, upholstery, or an envelope of fused parts."""
+    out = []
+    for r in rows:
+        kind = r.get("kind")
+        if r.get("envelope") or kind in ("hardware", "decorative", "upholstery") or r.get("group") == "fittings":
+            continue
+        if kind not in ("board", "glass", "leg", "assembly"):
+            continue
+        dims = r.get("dims") or {}
+        if kind == "board" and not (dims.get("length") and dims.get("width")):
+            continue
+        if kind == "glass" and not (dims.get("width") and dims.get("height")):
+            continue
+        if kind == "leg" and not dims.get("length"):
+            continue
+        if kind == "assembly" and not (dims.get("width") and dims.get("height")):
+            continue
+        out.append(r)
+    return out
+
+
+def place_badges(lay: DimLayout, badges: list[dict[str, Any]], image_box: tuple[float, float, float, float], px: tuple[int, int]) -> None:
+    """One schedule number (P3) on the component, from the captured edge — not a dimension line."""
+    ix, iy, iw, ih = image_box
+    s = iw / px[0]
+    for d in badges:
+        if not d.get("a") or not d.get("b") or not d.get("ref"):
+            continue
+        d["_a"] = (ix + d["a"][0] * s, iy + ih - d["a"][1] * s)
+        d["_b"] = (ix + d["b"][0] * s, iy + ih - d["b"][1] * s)
+        n = d.get("n") or [0, -1]
+        nl = math.hypot(n[0], n[1]) or 1
+        d["_n"] = (n[0] / nl, -n[1] / nl)
+        lay.callout(d, str(d["ref"]))
+
+
+# A side, a back, a divider or a door stands up. A top, a shelf, a plinth or a drawer front lies with its long side across.
+_UPRIGHT = re.compile(r"\b(sides?|dividers?|partitions?|backs?|doors?)\b|جانب|فاصل|خلف|ضلف|باب", re.I)
+
+
+def _upright(row: dict[str, Any]) -> bool:
+    if row.get("kind") == "leg" or row.get("group") == "doors":
+        return True
+    if row.get("group") in ("drawers", "shelves"):
+        return False
+    return bool(_UPRIGHT.search(f"{row.get('name') or ''} {row.get('name_ar') or ''}"))
+
+
+def _piece_face(row: dict[str, Any]) -> tuple[float, float, str, str, float | None, str, str]:
+    """(across, up, across-key, up-key, third value, third key, third unit)."""
+    d = row.get("dims") or {}
+    kind = row.get("kind")
+    if kind == "board":
+        length, width, th = float(d.get("length") or 0), float(d.get("width") or 0), d.get("thickness")
+        if _upright(row):
+            return width, length, "w", "L", float(th) if th else None, "thk", "mm"
+        return length, width, "L", "w", float(th) if th else None, "thk", "mm"
+    if kind == "glass":
+        th = d.get("thickness")
+        return float(d.get("width") or 0), float(d.get("height") or 0), "w", "h", float(th) if th else None, "thk", "mm"
+    if kind == "leg":
+        cross = d.get("cross_b")
+        return float(d.get("cross_a") or 0), float(d.get("length") or 0), "w", "L", float(cross) if cross else None, "d", "cm"
+    depth = d.get("depth")
+    return float(d.get("width") or 0), float(d.get("height") or 0), "w", "h", float(depth) if depth else None, "d", "cm"
+
+
+def _grid(n: int) -> tuple[int, int]:
+    if n <= 1:
+        return 1, 1
+    if n == 2:
+        return 2, 1
+    if n <= 4:
+        return 2, 2
+    return 3, 2
+
+
+def _context_grid(n: int) -> tuple[int, int]:
+    """About four contextual drawings on a landscape page. Fewer on a short page, so each one stays large."""
+    if n <= 1:
+        return 1, 1
+    if n == 2:
+        return 2, 1
+    return 2, 2
+
+
+def _dim_h(c: Canvas, sh: Sheet, x0: float, x1: float, y: float, text: str, lo: float, hi: float) -> None:
+    """A horizontal size under its edge. A short edge keeps the text clear of the arrows and inside [lo, hi]."""
+    c.setStrokeColor(DIM)
+    c.setFillColor(DIM)
+    c.setLineWidth(0.9)
+    span = abs(x1 - x0)
+    c.line(x0, y, x1, y)
+    if span >= 16:
+        _head(c, (x0, y), (x1, y))
+        _head(c, (x1, y), (x0, y))
+    sh.log.append(text)
+    c.setFont("Sans-Bold", 11)
+    out = shaped(text)
+    tw = pdfmetrics.stringWidth(out, "Sans-Bold", 11)
+    mid = (x0 + x1) / 2
+    if tw + 2 < hi - lo:
+        mid = min(max(mid, lo + tw / 2 + 1), hi - tw / 2 - 1)
+    c.drawCentredString(mid, y - 14, out)
+
+
+def _dim_v(c: Canvas, sh: Sheet, x: float, y0: float, y1: float, text: str, lo: float, hi: float) -> None:
+    """A vertical size beside its edge, reading upward. A short edge shifts the text so it stays inside the card."""
+    c.setStrokeColor(DIM)
+    c.setFillColor(DIM)
+    c.setLineWidth(0.9)
+    c.line(x, y0, x, y1)
+    if abs(y1 - y0) >= 16:
+        _head(c, (x, y0), (x, y1))
+        _head(c, (x, y1), (x, y0))
+    sh.log.append(text)
+    c.setFont("Sans-Bold", 11)
+    out = shaped(text)
+    tw = pdfmetrics.stringWidth(out, "Sans-Bold", 11)
+    cy = (y0 + y1) / 2
+    if abs(y1 - y0) < tw + 4:
+        cy = min(max(y0 + tw / 2 + 2, lo + tw / 2 + 1), hi - tw / 2 - 1)
+    c.saveState()
+    c.translate(x + 14, cy)
+    c.rotate(90)
+    c.setFillColor(DIM)
+    c.setFont("Sans-Bold", 11)
+    c.drawCentredString(0, 0, out)
+    c.restoreState()
+
+
+def _head(c: Canvas, tip: tuple[float, float], toward: tuple[float, float]) -> None:
+    ang = math.atan2(tip[1] - toward[1], tip[0] - toward[0])
+    length = 3.4
+    p = c.beginPath()
+    p.moveTo(*tip)
+    p.lineTo(tip[0] - length * math.cos(ang - 0.4), tip[1] - length * math.sin(ang - 0.4))
+    p.lineTo(tip[0] - length * math.cos(ang + 0.4), tip[1] - length * math.sin(ang + 0.4))
+    p.close()
+    c.drawPath(p, stroke=0, fill=1)
+
+
+def draw_piece_card(c: Canvas, sh: Sheet, box: tuple[float, float, float, float], row: dict[str, Any], lang: Lang, T: dict[str, str], mat_name: str, estimated: bool) -> None:
+    """One component: its number, name, quantity, material, and an orthographic face with sizes parallel to the edges."""
+    x, y, w, h = box
+    c.setStrokeColor(LINE)
+    c.setFillColor(WHITE)
+    c.setLineWidth(0.7)
+    c.roundRect(x, y, w, h, 4, stroke=1, fill=1)
+    region = (x, y, w, h)
+    name = shop_name(row, lang)
+    qty = T["qty_n"].format(n=int(row.get("quantity") or 1))
+    ref = str(row.get("ref") or "")
+    ref_w = sh.text(region, 8, y + h - 16, ref, 12, bold=True, color=GOLD_REF)
+    qw = pdfmetrics.stringWidth(shaped(qty), "Sans-Bold", 9)
+    sh.text(region, w - 8 - qw, y + h - 16, qty, 9, bold=True, color=NAVY)
+    sh.text(region, 8 + ref_w + 6, y + h - 16, name, 9.5, bold=True, width=max(20, w - ref_w - qw - 28))
+    line_y = y + h - 30
+    if mat_name:
+        sh.text(region, 8, line_y, mat_name, 7.4, color=MUTED, width=w - 16)
+        line_y -= 11
+    if estimated:
+        sh.text(region, 8, line_y, T["est_size"], 8, bold=True, color=GOLD_REF)
+        line_y -= 12
+    across, up, ak, uk, third, tk, unit = _piece_face(row)
+    if across <= 0 or up <= 0:
+        return
+    top = line_y - 6
+    bottom = y + 32
+    right_g, left_g = 46.0, 10.0
+    if third and unit == "mm":
+        left_g = 96.0
+    elif third:
+        left_g = 72.0
+    avail_w, avail_h = w - left_g - right_g, top - bottom
+    if avail_w < 24 or avail_h < 24:
+        return
+    scale = min(avail_w / across, avail_h / up)
+    rw, rh = across * scale, up * scale
+    ox = x + left_g + (avail_w - rw) / 2
+    oy = bottom + (avail_h - rh) / 2
+    c.setStrokeColor(NAVY)
+    c.setFillColor(HexColor("#F4F7FB"))
+    c.setLineWidth(1.15)
+    c.rect(ox, oy, rw, rh, stroke=1, fill=1)
+    cm = T["cm"]
+    _dim_h(c, sh, ox, ox + rw, oy - 9, f"{T[ak]} {num(across)} {cm}", x + 4, x + w - 8)
+    _dim_v(c, sh, ox + rw + 10, oy, oy + rh, f"{T[uk]} {num(up)} {cm}", bottom, top)
+    if third is None:
+        return
+    unit_word = T["mm"] if unit == "mm" else cm
+    caption = f"{T[tk]} {num(third)} {unit_word}" + (f" · {T['enlarged']}" if unit == "mm" else "")
+    sh.log.append(caption)
+    c.setFont("Sans-Bold", 8)
+    shown = shaped(caption)
+    tw = pdfmetrics.stringWidth(shown, "Sans-Bold", 8)
+    if unit == "mm":
+        bw, bh = 12.0, min(max(rh * 0.45, 28.0), 52.0)
+        bx, by = ox - 22, oy
+        c.setFillColor(HexColor("#E7EEF6"))
+        c.setStrokeColor(NAVY)
+        c.setLineWidth(0.8)
+        c.rect(bx, by, bw, bh, stroke=1, fill=1)
+        c.setFillColor(DIM)
+        c.setFont("Sans-Bold", 8)
+        # one line, beside the edge it measures, so it cannot collide with itself
+        if bx - tw - 3 >= x + 3:
+            c.drawRightString(bx - 3, by + bh / 2 - 3, shown)
+        else:
+            c.drawString(x + 4, min(by + bh + 3, top - 11), shown)
+    else:
+        c.setFillColor(DIM)
+        c.drawRightString(min(ox - 6, x + w - 8), oy + min(rh, 36) / 2, shown)
+
+
+def _card_head(c: Canvas, sh: Sheet, box: tuple[float, float, float, float], row: dict[str, Any], lang: Lang, T: dict[str, str], mat_name: str, estimated: bool) -> float:
+    """The card's name block. Returns the y under it, where the drawing starts."""
+    x, y, w, h = box
+    c.setStrokeColor(LINE)
+    c.setFillColor(WHITE)
+    c.setLineWidth(0.7)
+    c.roundRect(x, y, w, h, 4, stroke=1, fill=1)
+    region = (x, y, w, h)
+    ref = str(row.get("ref") or "")
+    name = shop_name(row, lang)
+    qty = T["qty_n"].format(n=int(row.get("quantity") or 1))
+    ref_w = sh.text(region, 8, y + h - 15, ref, 11, bold=True, color=GOLD_REF)
+    qw = pdfmetrics.stringWidth(shaped(qty), "Sans-Bold", 8.5)
+    sh.text(region, w - 8 - qw, y + h - 15, qty, 8.5, bold=True, color=NAVY)
+    sh.text(region, 8 + ref_w + 5, y + h - 15, name, 9, bold=True, width=max(20, w - ref_w - qw - 26))
+    line_y = y + h - 28
+    ew = pdfmetrics.stringWidth(shaped(T["est_size"]), "Sans-Bold", 8) if estimated else 0
+    if estimated:
+        sh.text(region, w - 8 - ew, line_y, T["est_size"], 8, bold=True, color=GOLD_REF)
+    if mat_name:
+        sh.text(region, 8, line_y, mat_name, 7.6, color=MUTED, width=w - 28 - ew)
+    return line_y - 6 if (mat_name or estimated) else line_y + 8
+
+
+WOOD_MAPS = Path(__file__).resolve().parent.parent / "assets" / "woods"  # the site's built-in maps (frontend public/woods), small
+BUILT_IN_MAP = re.compile(r"/woods/([a-z0-9_-]+)\.(?:jpg|png|webp)")
+
+
+@lru_cache(maxsize=None)
+def _wood_map(name: str) -> bytes | None:
+    path = WOOD_MAPS / f"{name}.jpg"
+    return path.read_bytes() if re.fullmatch(r"[a-z0-9_-]+", name) and path.is_file() else None
+
+
+def swatch_image(g: dict[str, Any], textures: dict[str, bytes]) -> bytes | None:
+    """The material's own picture: the customer's texture, a built-in wood map, or the map of the wood or finish
+    they chose. None for a paint, an uploaded texture that could not be read, or a material without a map."""
+    url = g.get("texture") or ""
+    if url:
+        found = BUILT_IN_MAP.fullmatch(url)
+        return textures.get(url) or (_wood_map(found.group(1)) if found else None)
+    return _wood_map(g["wood"]) if g.get("wood") else None
+
+
+def draw_swatch(c: Canvas, g: dict[str, Any], textures: dict[str, bytes], x: float, y: float, size: float) -> None:
+    tex = swatch_image(g, textures)
+    if tex:
+        c.drawImage(ImageReader(io.BytesIO(tex)), x, y, size, size)
+    else:
+        c.setFillColor(HexColor(g.get("color") or "#EEF1F4"))
+        c.rect(x, y, size, size, stroke=0, fill=1)
+        if g.get("cls") in ("mirror", "glass") or g.get("kind") in ("glass", "mirror"):
+            c.setStrokeColor(WHITE)
+            c.setLineWidth(1.4)
+            c.line(x + 4, y + size - 3, x + size * 0.55, y + 3)
+        if not g.get("color"):  # nothing known: hatched, never a made-up colour
+            c.saveState()
+            p = c.beginPath()
+            p.rect(x, y, size, size)
+            c.clipPath(p, stroke=0, fill=0)
+            c.setStrokeColor(HexColor("#C3CAD3"))
+            c.setLineWidth(0.6)
+            for k in range(-int(size), int(size), 5):
+                c.line(x + k, y, x + k + size, y + size)
+            c.restoreState()
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.5)
+    c.rect(x, y, size, size, stroke=1, fill=0)
+
+
+PANEL_W, SWATCH, PANEL_PAD = 156.0, 28.0, 6.0
+P_NAME, P_NAME_LH, P_FACT, P_FACT_LH, P_GAP = 8.6, 10.6, 7.6, 9.6, 8.0
+HEX_END = re.compile(r"^(.*?)\s*(#[0-9A-F]{6})$")
+
+
+def _thickness(g: dict[str, Any], row: dict[str, Any], T: dict[str, str]) -> str | None:
+    """The chosen material's thickness, else the piece's own as drawn; both when they differ."""
+    drawn = (row.get("dims") or {}).get("thickness") if row.get("kind") in ("board", "glass") else None
+    chosen = g.get("thickness_mm")
+    if chosen:
+        far = drawn is not None and abs(float(chosen) - float(drawn)) >= 1
+        return f"{num(float(chosen))} {T['mm']}" + (f" · {T['m_drawn'].format(mm=num(float(drawn)))}" if far else "")
+    return f"{num(float(drawn))} {T['mm']}" if drawn else None
+
+
+def _panel_blocks(groups: list[dict[str, Any]], row: dict[str, Any], T: dict[str, str], room: float) -> tuple[list[dict[str, Any]], float, int]:
+    """Each material of the piece as lines that fit the panel; as many as fit `room` (the rest counted)."""
+    text_w = PANEL_W - 2 * PANEL_PAD - SWATCH - 5
+    blocks, used = [], PANEL_PAD * 2
+    for n, g in enumerate(groups):
+        facts = list(g.get("facts") or [])
+        thick = _thickness(g, row, T)
+        if thick:
+            facts.insert(min(len(facts), 2 if facts and facts[0][0] == T["m_material"] and len(facts) > 1 and facts[1][0] == T["m_board"] else 1), (T["m_thick"], thick))
+        title = g.get("title") or g.get("name") or ""
+        name = wrap(title, "Sans-Bold", P_NAME, text_w - 22, 2)
+        facts = [f for f in facts if f[1] != title]  # the title already says it
+        lines = []
+        for label, value in facts:
+            lw = pdfmetrics.stringWidth(shaped(f"{label}:"), "Sans", P_FACT) + 3
+            lines.append((f"{label}:", lw, wrap(value, "Sans-Bold", P_FACT, max(30.0, text_w - lw), 2)))
+        tag = T["est_photo"] if g.get("source") == "model" else None
+        height = max(SWATCH, P_NAME_LH * len(name) + P_FACT_LH * (sum(len(v) for _, _, v in lines) + bool(tag)))
+        more = len(groups) - n - 1
+        if blocks and used + P_GAP + height + (P_FACT_LH if more else 0) > room:
+            return blocks, used + P_FACT_LH, len(groups) - n
+        used += (P_GAP if blocks else 0) + height
+        blocks.append({"g": g, "name": name, "lines": lines, "tag": tag, "h": height})
+    return blocks, used, 0
+
+
+def draw_material_panel(c: Canvas, sh: Sheet, panel: tuple[float, float, float, float], blocks: list[dict[str, Any]], hidden: int, textures: dict[str, bytes], T: dict[str, str]) -> None:
+    x, y, w, h = panel
+    c.setFillColor(HexColor("#F8FAFC"))
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.5)
+    c.roundRect(x, y, w, h, 3, stroke=1, fill=1)
+    inner = (x + PANEL_PAD, y, w - 2 * PANEL_PAD, h)
+    top = y + h - PANEL_PAD
+    for k, b in enumerate(blocks):
+        if k:
+            c.setStrokeColor(LINE)
+            c.line(x + PANEL_PAD, top - P_GAP / 2 + 0.5, x + w - PANEL_PAD, top - P_GAP / 2 + 0.5)
+            top -= P_GAP
+        g = b["g"]
+        draw_swatch(c, g, textures, sh.xbox(inner, 0, SWATCH), top - SWATCH, SWATCH)
+        tx = SWATCH + 5
+        yy = top  # each line takes its height; the text sits on its lower part
+        for n, line in enumerate(b["name"]):
+            yy -= P_NAME_LH
+            off = 0
+            if n == 0:
+                off = sh.text(inner, tx, yy + 2.4, g["ref"], P_NAME, bold=True, color=GOLD_REF) + 4
+            sh.text(inner, tx + off, yy + 2.4, line, P_NAME, bold=True, color=NAVY, width=inner[2] - tx - off)
+        for label, lw, values in b["lines"]:
+            for n, value in enumerate(values):
+                yy -= P_FACT_LH
+                if n == 0:
+                    sh.text(inner, tx, yy + 2.2, label, P_FACT, color=MUTED)
+                # a colour code drawn on its own: "#" would move to the far end inside Arabic text
+                word, code = (HEX_END.match(value).groups() if HEX_END.match(value) else (value, ""))
+                ww = sh.text(inner, tx + lw, yy + 2.2, word, P_FACT, bold=True, color=INNER, width=inner[2] - tx - lw) if word else -4
+                if code:
+                    sh.text(inner, tx + lw + ww + 4, yy + 2.2, code, P_FACT, color=INNER)
+        if b["tag"]:
+            yy -= P_FACT_LH
+            sh.text(inner, tx, yy + 2.2, b["tag"], P_FACT, bold=True, color=GOLD_REF, width=inner[2] - tx)
+        top -= b["h"]
+    if hidden:
+        sh.text(inner, 0, top - P_FACT_LH, T["m_more"].format(n=hidden), P_FACT, color=MUTED)
+
+
+def _ink(image: bytes) -> tuple[int, int, int, int] | None:
+    """Where the drawing has ink, in image pixels (left, top, right, bottom)."""
+    return Image.open(io.BytesIO(image)).convert("L").point(lambda v: 255 if v < 247 else 0).getbbox()
+
+
+def _place_panel(area: tuple[float, float, float, float], ib: tuple[float, float, float, float], px: tuple[int, int], image: bytes, height: float,
+                 rtl: bool) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float], tuple[float, float, float, float], bool]:
+    """(the material panel, the drawing's own region, the image box, whether the panel lies inside that region).
+    The drawing keeps its scale: beside it when the card's whitespace allows (the picture slides over, its blank
+    margin clipped), else in a corner clear of the model, else over the start-top corner."""
+    ax, ay, aw, ah = area
+    s = ib[2] / px[0]
+    bb = _ink(image) or (0, 0, px[0], px[1])
+    cx0, cx1 = ib[0] + bb[0] * s, ib[0] + bb[2] * s
+    cy0, cy1 = ib[1] + ib[3] - bb[3] * s, ib[1] + ib[3] - bb[1] * s
+    room = 34.0  # the dimension lanes beside the model
+    side = PANEL_W + 2 * PANEL_PAD
+    py = ay + ah - PANEL_PAD - height
+    if (cx1 - cx0) + 2 * room <= aw - side:
+        panel = (ax + aw - PANEL_PAD - PANEL_W if rtl else ax + PANEL_PAD, py, PANEL_W, height)
+        region = (ax, ay, aw - side, ah) if rtl else (ax + side, ay, aw - side, ah)
+        dx = region[0] + region[2] / 2 - (cx0 + cx1) / 2
+        return panel, region, (ib[0] + dx, ib[1], ib[2], ib[3]), False
+    grown = rect(cx0 - room, cy0 - room, cx1 + room, cy1 + room)
+    start, end = (ax + aw - PANEL_PAD - PANEL_W, ax + PANEL_PAD) if rtl else (ax + PANEL_PAD, ax + aw - PANEL_PAD - PANEL_W)
+    for x0, y0 in ((start, py), (start, ay + PANEL_PAD), (end, py), (end, ay + PANEL_PAD)):
+        if not rect(x0, y0, x0 + PANEL_W, y0 + height).intersects(grown):
+            return (x0, y0, PANEL_W, height), area, ib, True
+    return (start, py, PANEL_W, height), area, ib, True
+
+
+def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool,
+                       textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None) -> None:
+    """Each piece in its real place on the model, its materials beside it. Four to a landscape page."""
+    by_ref = {r.get("ref"): r for r in schedule}
+    estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
+    cards = report.setdefault("cards", []) if report is not None else []
+    per = 4
+    pages = math.ceil(len(shots) / per)
+    for i in range(pages):
+        chunk = shots[i * per:(i + 1) * per]
+        page_no = i + 2
+        hy = PH - MARGIN - 22
+        c.setFillColor(AMBER)
+        c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
+        head = (MARGIN, hy, PW - 2 * MARGIN, 20)
+        sh.text(head, 0, hy + 4, T["pieces"], 12, bold=True, color=NAVY)
+        sh.text(head, 130, hy + 5, f"{ref} · {title}", 8, color=MUTED, width=PW - 2 * MARGIN - 210)
+        gen = f"{page_no} / {total}"
+        gw = pdfmetrics.stringWidth(gen, "Sans-Bold", 9)
+        sh.text(head, PW - 2 * MARGIN - gw, hy + 4, gen, 9, bold=True, color=NAVY)
+        cols, rows = _context_grid(len(chunk))
+        gap = 8.0
+        top = hy - 6
+        bottom = MARGIN + 16
+        left, right = MARGIN, PW - MARGIN
+        cw = (right - left - gap * (cols - 1)) / cols
+        ch = (top - bottom - gap * (rows - 1)) / rows
+        for n, shot in enumerate(chunk):
+            row = by_ref.get(shot.get("ref")) or {"ref": shot.get("ref"), "name": shot.get("ref"), "quantity": 1}
+            col, r = n % cols, n // cols
+            box = (left + col * (cw + gap), top - (r + 1) * ch - r * gap, cw, ch)
+            # every material the piece is made of (several when its parts differ), in M order
+            here = [m for m in mats if row.get("ref") in m["refs"]] or [m for m in mats if m["ref"] == mat_of.get(shot.get("ref") or "")]
+            dims = [dict(d) for d in shot.get("dims") or []]
+            estimated = bool(row.get("verify")) or any(m["ref"] in estimated_mats for m in here)
+            # the materials are in the panel: the name line keeps its place (the drawing its size)
+            line_y = _card_head(c, sh, box, row, lang, T, "", estimated)
+            if not estimated:
+                line_y -= 14
+            img = images.get(shot.get("url") or "")
+            if not img:
+                continue
+            x, y, w, h = box
+            px = (int(shot.get("width") or 1), int(shot.get("height") or 1))
+            area = (x + 2, y + 2, w - 4, line_y - y - 2)
+            ib = _image_box(area, px, 0)
+            blocks, used, hidden = _panel_blocks(here, row, T, area[3] - 2 * PANEL_PAD)
+            panel, region, ib, inside = _place_panel(area, ib, px, img, used, rtl) if blocks else (None, area, ib, False)
+            c.saveState()
+            clip = c.beginPath()
+            clip.rect(*area)
+            c.clipPath(clip, stroke=0, fill=0)
+            c.drawImage(ImageReader(io.BytesIO(img)), ib[0], ib[1], ib[2], ib[3], mask="auto")
+            c.restoreState()
+            keep_out = [rect(panel[0], panel[1], panel[0] + panel[2], panel[1] + panel[3]).buffer(3)] if panel and inside else None
+            lay = layout_view(dims, (region[0] - 1, region[1] - 1, region[2] + 2, region[3] + 1), ib, px, img, T, keep_out, text_pt=13, roomy=True)
+            draw_dims(c, lay, rtl)
+            if panel:
+                draw_material_panel(c, sh, panel, blocks, hidden, textures or {}, T)
+            cards.append({"ref": row.get("ref"), "box": box, "image": ib, "panel": panel, "materials": [b["g"]["ref"] for b in blocks], "hidden": hidden,
+                          "placed": lay.placed, "callouts": lay.callouts})
+        foot = (MARGIN, MARGIN, PW - 2 * MARGIN, 14)
+        sh.text(foot, 0, MARGIN + 2, T["piece_foot"], 7.2, color=MUTED, width=PW - 2 * MARGIN - 70)
+        c.showPage()
+
+
+def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int) -> None:
+    """Further landscape pages, 4–6 component drawings each (fewer on a short last page, drawn larger)."""
+    names = {m["ref"]: m for m in mats}
+    estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
+    per = 6
+    pages = math.ceil(len(pieces) / per)
+    for i in range(pages):
+        chunk = pieces[i * per:(i + 1) * per]
+        page_no = i + 2
+        hx, hy = MARGIN, PH - MARGIN - 22
+        c.setFillColor(AMBER)
+        c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
+        head = (MARGIN, hy, PW - 2 * MARGIN, 20)
+        sh.text(head, 0, hy + 4, T["pieces"], 12, bold=True, color=NAVY)
+        sh.text(head, 130, hy + 5, f"{ref} · {title}", 8, color=MUTED, width=PW - 2 * MARGIN - 210)
+        gen = f"{page_no} / {total}"
+        gw = pdfmetrics.stringWidth(gen, "Sans-Bold", 9)
+        sh.text(head, PW - 2 * MARGIN - gw, hy + 4, gen, 9, bold=True, color=NAVY)
+        cols, rows = _grid(len(chunk))
+        gap = 8.0
+        top = hy - 6
+        bottom = MARGIN + 18
+        left, right = MARGIN, PW - MARGIN
+        cw = (right - left - gap * (cols - 1)) / cols
+        ch = (top - bottom - gap * (rows - 1)) / rows
+        for n, row in enumerate(chunk):
+            col, r = n % cols, n // cols
+            box = (left + col * (cw + gap), top - (r + 1) * ch - r * gap, cw, ch)
+            mat_ref = mat_of.get(row.get("ref") or "")
+            mat = names.get(mat_ref or "")
+            mat_name = f"{mat_ref} · {mat['name']}" if mat else (mat_ref or "")
+            draw_piece_card(c, sh, box, row, lang, T, mat_name, bool(row.get("verify")) or (mat_ref in estimated_mats if mat_ref else False))
+        foot = (MARGIN, MARGIN, PW - 2 * MARGIN, 14)
+        sh.text(foot, 0, MARGIN + 2, T["piece_foot"], 7.2, color=MUTED, width=PW - 2 * MARGIN - 70)
+        c.showPage()
+
+
 # ---------------------------------------------------------------- page planning
 
 
-def regions(complexity: str, n_views: int, bottom: float, cap: float = 0.34) -> dict[str, Any]:
-    """The page's regions (x, y, w, h in pt, y up). The bottom section is as tall as its content needs (the
-    schedule's rows per column, the construction details, the customer's notes) within limits; the drawings take
-    everything else, so they stay the largest content."""
+def regions(complexity: str, n_views: int) -> dict[str, Any]:
+    """The page's regions (x, y, w, h in pt, y up). No component table: the drawings take that space. A narrow
+    sidebar holds the appearance, materials, shop notes and the link to the full specification."""
     x0, y0, w, h = MARGIN, MARGIN, PW - 2 * MARGIN, PH - 2 * MARGIN
-    header = 44.0
-    footer = 12.0
-    bottom = min(max(bottom, 74.0), cap * h)
-    main_h = h - header - footer - bottom - 12
-    main_y = y0 + footer + bottom + 8
-    aside_w = 0.215 * w
-    draw_w = w - aside_w - 8
+    header, footer, gap = 44.0, 11.0, 4.0
+    main_y = y0 + footer + gap
+    main_h = h - header - footer - gap
+    aside_w = 0.195 * w
+    draw_w = w - aside_w - gap
     views: list[tuple[float, float, float, float]] = []
     if n_views <= 1:
         views = [(x0, main_y, draw_w, main_h)]
-    elif complexity == "complex" or n_views == 2:
-        first = 0.47 if complexity == "complex" else 0.6
-        a = draw_w * first - 4
-        views = [(x0, main_y, a, main_h), (x0 + a + 8, main_y, draw_w - a - 8, main_h)]
+    elif n_views >= 3 and complexity != "complex":
+        # A third view only when the capture asked for one (a part the two main views cannot show).
+        a = draw_w * 0.62 - 3
+        half = (main_h - 4) / 2
+        views = [(x0, main_y, a, main_h), (x0 + a + 4, main_y + half + 4, draw_w - a - 4, half), (x0 + a + 4, main_y, draw_w - a - 4, half)]
     else:
-        a = draw_w * 0.56 - 4
-        half = (main_h - 8) / 2
-        views = [(x0, main_y, a, main_h), (x0 + a + 8, main_y + half + 8, draw_w - a - 8, half), (x0 + a + 8, main_y, draw_w - a - 8, half)]
-    aside = (x0 + draw_w + 8, main_y, aside_w, main_h)
-    side_w = 0.31 * w
-    return {
-        "header": (x0, PH - MARGIN - header, w, header), "views": views, "aside": aside,
-        "schedule": (x0, y0 + footer + 4, w - side_w - 8, bottom), "notes": (x0 + w - side_w, y0 + footer + 4, side_w, bottom),
-        "footer": (x0, y0, w, footer),
-    }
+        first = 0.5 if complexity == "complex" else 0.62
+        a = draw_w * first - 3
+        views = [(x0, main_y, a, main_h), (x0 + a + 4, main_y, draw_w - a - 4, main_h)]
+    aside = (x0 + draw_w + gap, main_y, aside_w, main_h)
+    return {"header": (x0, PH - MARGIN - header, w, header), "views": views, "aside": aside, "footer": (x0, y0, w, footer)}
 
 
 # ---------------------------------------------------------------- materials (resolved, grouped, every one listed)
@@ -455,7 +1001,9 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
         edit = chosen.get(pid) or {}
         m = edit.get("material") or {}
         if m.get("kind"):
-            key = repr((m.get("kind"), m.get("name"), m.get("wood_type"), m.get("thickness_mm"), (m.get("finish") or {}).get("name"), m.get("color_name"), edit.get("color"), edit.get("mapUrl")))
+            paint = m.get("paint") or {}
+            key = repr((m.get("kind"), m.get("name"), m.get("wood_type"), m.get("thickness_mm"), (m.get("finish") or {}).get("name"), m.get("color_name"), edit.get("color"), edit.get("mapUrl"),
+                        paint.get("name"), paint.get("color")))
             g = next((x for x in groups if x["key"] == key), None)
             if not g:
                 g = {"key": key, "source": "chosen", "material": m, "kind": m["kind"], "color": _hex(edit.get("color")), "texture": edit.get("mapUrl"), "refs": []}
@@ -466,13 +1014,17 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
         cls = rec.get("class") if rec.get("class") in CLASS else None
         finish = rec.get("finish") if rec.get("finish") in FINISH else anchor.get("finish") if anchor.get("finish") in FINISH else None
         color = _hex(anchor.get("color")) or _hex(rec.get("color")) or _hex(parts_color.get(pid))
+        # A picture pasted on the part, with no wood or fabric chosen: that picture is the finish.
+        picture = edit.get("mapUrl") if isinstance(edit.get("mapUrl"), str) and edit.get("mapUrl") else None
         for g in groups:  # linked to any member of a group of the same kind and finish: one material
+            if g.get("texture") != picture:
+                continue
             if g["source"] in ("model", "unknown") and g.get("cls") == cls and g.get("finish") == finish and (
                     (color and any(math.dist(_lab(color), _lab(x)) <= SAME_COLOUR for x in g["colors"])) or (not color and not g["colors"])):
                 if color and color not in g["colors"]:
                     g["colors"].append(color)
                 return g
-        g = {"key": repr((cls, finish, color)), "source": "model" if cls else "unknown", "cls": cls, "finish": finish, "color": color, "colors": [color] if color else [], "texture": None, "refs": []}
+        g = {"key": repr((cls, finish, color, picture)), "source": "model" if cls else "unknown", "cls": cls, "finish": finish, "color": color, "colors": [color] if color else [], "texture": picture, "refs": []}
         groups.append(g)
         return g
 
@@ -485,31 +1037,81 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
                 g["refs"].append(row["ref"])
             of_row.setdefault(row["ref"], g["key"])
     out = [g for g in groups if g["refs"]]
+    coded = lambda h: f"{colour_name(h, lang)} {h}" if h else ""  # noqa: E731
+    named = lambda name, h: f"{name} {h}".strip() if name else coded(h)  # the customer's own colour word, else ours  # noqa: E731
     for i, g in enumerate(out):
         g["ref"] = f"M{i + 1}"
         # a textured finish (wood, fabric) is its texture: its base colour (white under the texture) is never named
-        swatch = f"{colour_name(g['color'], lang)} {g['color']}" if g.get("color") and not g.get("texture") else ""
+        swatch = coded(g["color"]) if g.get("color") and not g.get("texture") else ""
+        # `facts`: what the component cards print beside each drawing, one labelled line each (board, thickness,
+        # surface, paint, colour, sheen); `wood`: the built-in wood map of a visible, unpainted wood or finish.
+        facts: list[tuple[str, str]] = []
+        g["wood"] = None
         if g["source"] == "chosen":
             m, kind = g["material"], g["kind"]
+            paint = m.get("paint") if kind == "wood" else (m if kind == "paint" else None)
+            paint = paint or {}
+            paint_hex = _hex(paint.get("color")) or (g["color"] if paint else None)
+            paint_text = " · ".join(x for x in (paint.get("name"), paint.get("color_name")) if x)
             if kind == "wood":
                 body, finish = _type_text(m, lang)
                 wtype = m.get("wood_type") or ""
                 if ar and body and wtype in WOOD_TYPES["ar"] and not re.search(r"[؀-ۿ]", m.get("name") or "x"):
                     body = WOOD_TYPES["ar"][wtype]  # a Latin trade name beside Arabic would read out of order
+                g["title"] = body or finish or T["unknown_type"]
                 g["name"] = (body or T["unknown_type"]) + (f" — {num(float(m['thickness_mm']))} {T['mm']}" if m.get("thickness_mm") else "")
-                g["detail"] = " · ".join(x for x in ((f"{T['surface']}: {finish}" if finish else ""), m.get("color_name") or "", swatch) if x)
+                g["detail"] = " · ".join(x for x in ((f"{T['surface']}: {finish}" if finish else ""), (f"{T['paint']}: {paint_text}" if paint_text else ""),
+                                                     m.get("color_name") or "", swatch) if x)
+                facts.append((T["m_board"], body or T["m_unset"]))
+                if m.get("thickness_mm"):
+                    g["thickness_mm"] = float(m["thickness_mm"])
+                if finish:
+                    facts.append((T["surface"], finish))
+                if paint:
+                    facts.append((T["paint"], paint.get("name") or T["m_unset"]))
+                    if paint_hex or paint.get("color_name"):
+                        facts.append((T["m_colour"], named(paint.get("color_name"), paint_hex)))
+                else:
+                    if m.get("color_name") or swatch:
+                        facts.append((T["m_colour"], named(m.get("color_name"), g["color"] if swatch else None)))
+                    surface = (m.get("finish") or {}).get("wood_type") or wtype
+                    g["wood"] = surface if surface in WOOD_TYPES["en"] else None
             else:
-                g["name"] = m.get("name") or T["unknown_type"]
+                g["name"] = g["title"] = m.get("name") or T["unknown_type"]
                 category = T.get({"paint": "paint", "fabric": "fabric", "leather": "fabric", "glass": "glass", "mirror": "glass", "metal": "metal"}.get(kind, ""), "")
                 g["detail"] = " · ".join(x for x in (category, m.get("color_name") or "", swatch) if x)
+                if kind == "paint":
+                    facts += [(T["m_board"], T["m_unset"]), (T["paint"], paint.get("name") or g["title"])]
+                    if paint_hex or paint.get("color_name"):
+                        facts.append((T["m_colour"], named(paint.get("color_name"), paint_hex)))
+                else:
+                    facts.append((T["m_material"], " · ".join(x for x in (category, m.get("name") or "") if x) or T["unknown_type"]))
+                    if m.get("color_name") or swatch:
+                        facts.append((T["m_colour"], named(m.get("color_name"), g["color"] if swatch else None)))
+                if m.get("thickness_mm"):
+                    g["thickness_mm"] = float(m["thickness_mm"])
+            if paint_hex:
+                g["color"] = paint_hex
+            if paint:
+                g["texture"] = None  # an opaque paint is what is seen, never the map under it
         elif g["source"] == "model":
             name = CLASS[g["cls"]][0 if ar else 1]
-            g["name"] = name  # said to be estimated on its own line (the tag), never mixed into the name
+            g["name"] = g["title"] = name  # said to be estimated on its own line (the tag), never mixed into the name
             board = "" if g["cls"] in ("mirror", "glass", "metal", "fabric", "leather") else T["board_tbd"]
             g["detail"] = " · ".join(x for x in (board, FINISH[g["finish"]][0 if ar else 1] if g.get("finish") else "", swatch) if x)
+            facts.append((T["m_material"], name))
+            if board:
+                facts.append((T["m_board"], T["m_unset"]))
+            if g.get("finish"):
+                facts.append((T["m_sheen"], FINISH[g["finish"]][0 if ar else 1]))
+            if swatch:
+                facts.append((T["m_colour"], swatch))
         else:
-            g["name"] = T["unknown_type"]
+            g["name"] = g["title"] = T["unknown_type"]
             g["detail"] = swatch
+            if swatch:
+                facts.append((T["m_colour"], swatch))
+        g["facts"] = facts
     by_key = {g["key"]: g["ref"] for g in out}
     return out, {ref: by_key[key] for ref, key in of_row.items()}
 
@@ -546,10 +1148,16 @@ GROUP_NAMES = [  # several grouped parts named for all of them (English pattern 
 ]
 
 
+def _readable(name: str) -> str:
+    """A model's node name as words ("Left_side_panel" → "Left side panel")."""
+    text = re.sub(r"\s+", " ", name.replace("_", " ")).strip()
+    return text[:1].upper() + text[1:]
+
+
 def shop_name(row: dict[str, Any], lang: Lang) -> str:
     """The component's name as the workshop says it. A row of several parts is named for all of them ("Side
     panels", "Top and bottom panels"), never after the first one ("Left side panel × 2")."""
-    names = [n for n in row.get("names") or [] if n]
+    names = [_readable(n) for n in row.get("names") or [] if n]
     if len(set(names)) > 1:
         for test, (ar, en) in GROUP_NAMES:
             if test(names):
@@ -557,7 +1165,7 @@ def shop_name(row: dict[str, Any], lang: Lang) -> str:
         own = row.get("names_ar") if lang == "ar" else names
         return " / ".join((own or names)[:2]) + (" …" if len(names) > 2 else "")
     if lang == "en":
-        return row.get("name") or row.get("ref")
+        return _readable(row.get("name") or "") or row.get("ref")
     own = (row.get("name_ar") or "").strip()
     if own and re.search(r"[؀-ۿ]", own):
         return own
@@ -685,14 +1293,14 @@ def draw_dims(c: Canvas, lay: DimLayout, rtl: bool) -> None:
     c.setLineCap(1)
     for p in lay.placed:  # extension lines first, then dimension lines, then labels (no line ever over a label)
         c.setStrokeColor(EXT)
-        c.setLineWidth(0.35)
+        c.setLineWidth(0.7)
         for e0, e1 in p.ext:
             c.line(*e0, *e1)
     for p in lay.placed:
         col = TEAL if p.dim.get("label", "").startswith("compartment") else DIM
         c.setStrokeColor(col)
         c.setFillColor(col)
-        c.setLineWidth(0.6)
+        c.setLineWidth(1.15)
         L_ = math.dist(p.a, p.b) or 1
         u = ((p.b[0] - p.a[0]) / L_, (p.b[1] - p.a[1]) / L_)
         if p.short:
@@ -753,11 +1361,9 @@ def _image_box(region: tuple[float, float, float, float], px: tuple[int, int], t
 
 
 # Printed sizes and line heights (≈ 1.3–1.45 × the font), one set for the whole page.
-SCHED_PT, SCHED_LH, ROW_PAD, HEAD_PT = 8.2, 10.8, 2.2, 7.8  # the component schedule
-SPEC_PT, SPEC_LH = 7.8, 10.8  # the construction details
-NOTE_PT, NOTE_LH = 8.0, 11.2  # the customer's requirements
-MAT_PT, MAT_LH, MAT_SMALL, MAT_SMALL_LH, MAT_GAP = 8.0, 10.6, 7.0, 9.6, 6.0  # the materials
-TABLE_GAP = 12.0
+SPEC_PT, SPEC_LH = 7.4, 9.2  # the construction details
+NOTE_PT, NOTE_LH = 7.4, 9.2  # the customer's requirements
+MAT_PT, MAT_LH, MAT_SMALL, MAT_SMALL_LH, MAT_GAP = 7.6, 9.4, 6.6, 8.2, 3.0  # the materials
 
 
 def _balanced(rows: list[Any], heights: list[float], tables: int) -> list[list[Any]]:
@@ -782,9 +1388,9 @@ def _columns(rows: list[Any]) -> list[list[Any]]:
 def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]] | None = None, images: dict[str, bytes] | None = None,
           appearance: bytes | None = None, appearance_ai: bool = False, textures: dict[str, bytes] | None = None, customer: str | None = None,
           page_url: str | None = None, now: datetime | None = None, model_materials: dict[str, dict[str, Any]] | None = None) -> tuple[bytes, dict[str, Any]]:
-    """(the PDF: exactly one A4 landscape page, the layout report: regions, every placed label polygon, callouts,
-    materials, schedule, every string drawn). `model_materials`: the source model's own record per part (its
-    category, finish and colour), used where the customer chose nothing."""
+    """(the PDF: A4 landscape, one assembly page plus component pages when the piece needs them; the layout report).
+    `model_materials`: the source model's own record per part (its category, finish and colour), used where the
+    customer chose nothing."""
     T = L[lang]
     rtl = lang == "ar"
     spec = task.get("spec") or {}
@@ -798,62 +1404,37 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     schedule = [dict(r) for r in (wo.get("schedule") or legacy_schedule(meta.get("parts") or []))]
     colors = {p.get("id"): p.get("color") for p in meta.get("parts") or []}
     mats, mat_of = materials_of(design, schedule, colors, lang, model_materials)
-    chosen_mm = {r["ref"]: next(((m.get("material") or {}).get("thickness_mm") for m in design.get("materials") or [] if m.get("part_id") in r.get("ids", []) and (m.get("material") or {}).get("thickness_mm")), None)
-                 for r in schedule}
     complexity = wo.get("complexity") or ("complex" if (meta.get("opened") or 0) else "medium")
     shown_views = views or []
     specs = spec_lines(wo.get("specs") or [], T, lang)
     note = (task.get("description") or "").strip()
+    # A simple piece stays on one page. Complex furniture, and a medium piece with more than four parts to cut,
+    # gets component drawings instead of crowding those sizes onto the assembly. When the capture rendered each
+    # piece in place on the model, those pictures are the component pages (about four per page).
+    # A capture that draws components in place never falls back to generic diagrams: every cut piece needs its picture.
+    cut = manufacturing_rows(schedule)
+    contextual = bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION)
+    shots: list[dict[str, Any]] = []
+    if contextual:
+        by_ref = {c.get("ref"): c for c in wo.get("components") or []}
+        missing = [r.get("ref") for r in cut if not images.get((by_ref.get(r.get("ref")) or {}).get("url") or "")]
+        if missing:
+            raise MissingDrawings(missing)
+        shots = [by_ref[r.get("ref")] for r in cut]
+    draw_pieces = not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
+    page_pieces = cut if draw_pieces else []
+    total_pages = 1 + (math.ceil(len(shots) / 4) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
+    made_refs = {r.get("ref") for r in (page_pieces or cut)}
 
-    # The bottom section is as tall as its content (each row and line measured at its printed size), the drawings
-    # take the rest. Text wraps rather than being cut: a long name or size takes a second line in its row.
-    x_all = PW - 2 * MARGIN
-    side_w = 0.31 * x_all
-    sched_w = x_all - side_w - 8
-    tables = 2 if len(schedule) > 6 else 1
-    table_w = (sched_w - TABLE_GAP * (tables - 1)) / tables
-    single = quantity == 1  # one piece: per unit and total are the same number, one column
-    # a very long schedule a little smaller (7.8 pt, still printed readable) so the drawings keep their room
-    s_pt, s_lh, pad = (SCHED_PT, SCHED_LH, ROW_PAD) if len(schedule) <= 18 else (7.8, 10.2, 2.0)
-    order = ["id", "part", "qty_col", "sizes", "mat"] if single else ["id", "part", "per", "total", "sizes", "mat"]
-    head = {k: ("#" if k == "id" else T[k]) for k in order}
-    texts = {r["ref"]: {"id": r["ref"], "part": shop_name(r, lang) + (f" ({T['added']})" if r.get("added") else ""),
-                        "qty_col": str(r["quantity"] * quantity), "per": str(r["quantity"]), "total": str(r["quantity"] * quantity),
-                        "sizes": size_text(r, T, chosen_mm.get(r["ref"])) + (f" · {T['verify']}" if r.get("verify") else ""), "mat": mat_of.get(r["ref"], "—")} for r in schedule}
-
-    def need(k: str) -> float:  # a column's own width: its heading and its longest value (bold where drawn bold)
-        values = [pdfmetrics.stringWidth(shaped(t[k]), "Sans-Bold" if k in ("id", "total", "qty_col") else "Sans", s_pt) for t in texts.values()]
-        return max([pdfmetrics.stringWidth(shaped(head[k]), "Sans-Bold", HEAD_PT), *values]) + 8
-
-    widths = {k: need(k) for k in order if k not in ("part", "sizes")}
-    free = table_w - sum(widths.values())
-    widths["sizes"] = min(need("sizes"), 0.56 * free)  # the sizes on one line where they can be, the name the rest
-    widths["part"] = free - widths["sizes"]
-    keys = [(k, widths[k] / table_w) for k in order]
-    cells_of: dict[str, dict[str, list[str]]] = {}
-    for r in schedule:
-        t_ = texts[r["ref"]]
-        cells_of[r["ref"]] = {k: (wrap(t_[k], "Sans", s_pt, widths[k] - 6, 2) if k in ("part", "sizes") else [t_[k]]) for k in order}
-    row_h = {r["ref"]: 2 * pad + s_lh * max(len(v) for v in cells_of[r["ref"]].values()) for r in schedule}
-    cols = _balanced(schedule, [row_h[r["ref"]] for r in schedule], tables)
-    note_w = side_w - 12 - (46 if page_url else 0)
-    note_lines = wrap(note, "Sans", NOTE_PT, note_w, 1000) if note else []
-    spec_wrapped = [wrap(line, "Sans", SPEC_PT, note_w, 2) for line in specs]
-    side_need = 12 + (16 + NOTE_LH * min(len(note_lines), 8) if note else 14) + (18 + SPEC_LH * sum(len(x) for x in spec_wrapped) if specs else 0)
-    sched_need = 30 + max(sum(row_h[r["ref"]] for r in col) for col in cols)
-    # a long schedule may take up to 40 % of the page; the drawings keep the larger share
-    R = regions(complexity, len(shown_views), max(sched_need, side_need), 0.4 if len(schedule) > 14 else 0.34)
-    room_h = R["schedule"][3] - 30
-    hidden_rows = 0
-    while max(sum(row_h[r["ref"]] for r in col) for col in cols) > room_h + 0.5 and len(schedule) - hidden_rows > 1:
-        hidden_rows += 1  # more than the tables hold: the rest is online (said so, never dropped silently)
-        cols = _balanced(schedule[: len(schedule) - hidden_rows], [row_h[r["ref"]] for r in schedule[: len(schedule) - hidden_rows]], tables)
+    # No component table. The drawings take that space; the sidebar holds the appearance, materials,
+    # shop notes and the link to the full specification (every component size stays in `schedule`).
+    R = regions(complexity, len(shown_views))
     out = io.BytesIO()
     c = Canvas(out, pagesize=(PW, PH), pageCompression=1)
     c.setTitle(f"{T['title']}: {task.get('title') or ''}")
     c.setAuthor("Sha2ty")
     sh = Sheet(c, rtl)
-    report: dict[str, Any] = {"regions": R, "views": [], "pages": 1}
+    report: dict[str, Any] = {"regions": R, "views": [], "pages": total_pages, "piece_count": len(shots) or len(page_pieces)}
 
     # ---- header: the piece, its quantity, its overall sizes each labelled (no ambiguous "a × b × c" in RTL)
     hx, hy, hw, hh = R["header"]
@@ -944,7 +1525,11 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
             blocks.append(rect(ib[0] + bx0 * s_, ib[1] + ib[3] - by1 * s_, ib[0] + bx1 * s_, ib[1] + ib[3] - by0 * s_).buffer(0.8))
         if img:
             c.drawImage(ImageReader(io.BytesIO(img)), ib[0], ib[1], ib[2], ib[3], mask="auto")
-        lay = layout_view([dict(d) for d in v.get("dims") or []], (x, y, w, h - top_room + 2), ib, px, img, T, blocks, shown_dims)
+        keep, badges = split_assembly_dims([dict(d) for d in v.get("dims") or []], keep_parts=not (draw_pieces or shots))
+        if draw_pieces or shots:
+            badges = [d for d in badges if d.get("ref") in made_refs]
+        lay = layout_view(keep, (x, y, w, h - top_room + 2), ib, px, img, T, blocks, shown_dims)
+        place_badges(lay, badges, ib, px)
         draw_dims(c, lay, rtl)
         report["views"].append({"key": v.get("key"), "region": region, "image": ib, "placed": lay.placed, "callouts": lay.callouts, "blocks": blocks[1 + bool(tech):]})
 
@@ -955,9 +1540,9 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     SW = 20.0
 
     def mat_lines(g: dict[str, Any], width: float, lines: int = 2) -> tuple[list[str], list[str], list[str]]:
-        tag = T["confirmed"] if g["source"] == "chosen" else T["estimated_tag"] if g["source"] == "model" else T["unspecified_tag"]
+        # Finish and board only. No "confirm with the customer" line on the printed page.
         name = wrap(g["name"], "Sans-Bold", MAT_PT, width - 22, lines)
-        detail = wrap(" · ".join(x for x in (tag, g.get("detail") or "") if x), "Sans", MAT_SMALL, width, lines)
+        detail = wrap(g.get("detail") or "", "Sans", MAT_SMALL, width, lines) if g.get("detail") else []
         refs = wrap(", ".join(g["refs"]), "Sans", MAT_SMALL, width, lines)
         return name, detail, refs
 
@@ -965,8 +1550,17 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         name, detail, refs = mat_lines(g, width, lines)
         return max(SW + 4, MAT_LH * len(name) + MAT_SMALL_LH * (len(detail) + len(refs))) + MAT_GAP
 
-    # One column, full; else one column, compact (one line each); only then two columns (compact).
-    room = 0.76 * ah - 18
+    # The photo stays small. Materials, shop notes and the link share the rest of the sidebar.
+    note_w = aw - 8
+    note_lines = wrap(note, "Sans", NOTE_PT, note_w, 1000) if note else []
+    spec_wrapped = [wrap(line, "Sans", SPEC_PT, note_w, 2) for line in specs]
+    spec_h = (12 + SPEC_LH * sum(len(x) for x in spec_wrapped)) if specs else 0
+    none_lines = [] if note else wrap(f"{T['requirements']}: {T['none']}", "Sans", NOTE_PT, note_w, 2)
+    note_h = (12 + NOTE_LH * min(len(note_lines), 5)) if note else (4 + NOTE_LH * len(none_lines))
+    qr_h = 50 if page_url else 0
+    # Materials keep a real share. Whatever is left goes to the appearance photo, so a short sidebar
+    # does not leave a blank band above the link.
+    room = max(64.0, ah * 0.38)
     lines, two = 2, False
     heights = [block_h(g, aw - SW - 6, 2) for g in mats]
     if sum(heights) > room:
@@ -979,7 +1573,8 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         heights = [block_h(g, col_w - SW - 6, 1) for g in mats]
     split_ = _balanced(list(range(len(mats))), heights, 2) if two else [list(range(len(mats)))]
     need_h = max(sum(heights[i] for i in col) for col in split_)
-    pic_h = max(0.24 * ah, min(0.42 * ah, ah - 18 - need_h))
+    used = 18 + need_h + spec_h + note_h + qr_h
+    pic_h = min(0.42 * ah, max(72.0, ah - used))
     c.setStrokeColor(LINE)
     c.roundRect(ax, ay + ah - pic_h, aw, pic_h, 4, stroke=1, fill=0)
     sh.text(aside, 6, ay + ah - 12, T["appearance"], 8.4, bold=True)
@@ -1001,29 +1596,15 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         tops[col] -= heights[i]
         width = col_w - SW - 6
         name, detail, refs = mat_lines(g, width, lines)
-        sx = sh.xbox(region, 0, SW)
-        tex = textures.get(g.get("texture") or "")
-        if tex:
-            c.drawImage(ImageReader(io.BytesIO(tex)), sx, top - SW, SW, SW)
-        else:
-            c.setFillColor(HexColor(g.get("color") or "#D7DCE2"))
-            c.rect(sx, top - SW, SW, SW, stroke=0, fill=1)
-            if g.get("cls") in ("mirror", "glass") or g.get("kind") in ("glass", "mirror"):
-                c.setStrokeColor(WHITE)
-                c.setLineWidth(1.4)
-                c.line(sx + 4, top - 3, sx + 11, top - SW + 3)
-        c.setStrokeColor(LINE)
-        c.setLineWidth(0.5)
-        c.rect(sx, top - SW, SW, SW, stroke=1, fill=0)
+        draw_swatch(c, g, textures, sh.xbox(region, 0, SW), top - SW, SW)
         y = top - MAT_PT
         # the ID on its own, then the name: mixed scripts in one string would reorder
         idw = sh.text(region, SW + 6, y, g["ref"], MAT_PT, bold=True, color=GOLD_REF)
         for k, line in enumerate(name):
             sh.text(region, SW + 6 + (idw + 5 if k == 0 else 0), y, line, MAT_PT, bold=True, width=width - (idw + 5 if k == 0 else 0))
             y -= MAT_LH
-        tag_colour = HexColor("#1F7A4D") if g["source"] == "chosen" else HexColor("#9A5B00")
-        for k, line in enumerate(detail):
-            sh.text(region, SW + 6, y + 1.2, line, MAT_SMALL, color=tag_colour if k == 0 else MUTED, width=width)
+        for line in detail:
+            sh.text(region, SW + 6, y + 1.2, line, MAT_SMALL, color=MUTED, width=width)
             y -= MAT_SMALL_LH
         for line in refs:
             sh.text(region, SW + 6, y + 1.2, line, MAT_SMALL, color=NAVY, width=width)
@@ -1031,93 +1612,76 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         drawn_refs.append(g["ref"])
     report["materials_drawn"] = drawn_refs
 
-    # ---- bottom: the component schedule, one or two tables balanced by their real row heights
-    sx_, sy_, sw_all, shh = R["schedule"]
-    sh.text(R["schedule"], 0, sy_ + shh - 10, T["schedule"], 9, bold=True)
-    head_y = sy_ + shh - 26
-    for ci, rows in enumerate(cols):
-        k = len(cols) - 1 - ci if rtl else ci
-        region = (sx_ + k * (table_w + TABLE_GAP), sy_, table_w, shh)
-        c.setFillColor(SOFTBG)
-        c.rect(region[0], head_y - 4.5, table_w, 15, stroke=0, fill=1)
-        xs, acc = [], 0.0
-        for key, share in keys:
-            xs.append((key, acc * table_w, share * table_w))
-            acc += share
-        for key, cx, cw in xs:
-            sh.text(region, cx + 3, head_y, head[key], HEAD_PT, bold=True, color=MUTED)
-        ry = head_y - 4.5
-        for r in rows:
-            h = row_h[r["ref"]]
-            for key, cx, cw in xs:
-                warn = key == "sizes" and r.get("verify")
-                for n, line in enumerate(cells_of[r["ref"]][key]):
-                    sh.text(region, cx + 3, ry - pad - s_pt - n * s_lh + 1, line, s_pt, bold=key in ("id", "total", "qty_col"),
-                            color=HexColor("#9A5B00") if warn else NAVY)
-            ry -= h
-            c.setStrokeColor(LINE)
-            c.setLineWidth(0.3)
-            c.line(region[0], ry, region[0] + table_w, ry)
-        if hidden_rows and ci == len(cols) - 1:
-            sh.text(region, 3, ry - 11, T["more_rows"].format(n=hidden_rows), 7.6, color=MUTED, width=table_w - 6)
-    report["schedule_shown"] = sum(len(rows) for rows in cols)
+    # The component list stays in the report (and the linked request). It is not drawn on this page.
+    report["schedule_shown"] = 0
     report["schedule_total"] = len(schedule)
-    report["schedule_columns"] = [len(rows) for rows in cols]
-    report["schedule_font"] = s_pt
-    report["row_heights"] = row_h
+    report["schedule_columns"] = []
+    report["schedule_font"] = None
+    report["row_heights"] = {}
 
-    # ---- bottom right: the customer's requirements (as tall as they are), the construction details, the QR link
-    nx, ny, nw, nh = R["notes"]
-    notes = R["notes"]
-    c.setFillColor(HexColor("#FFF8EC"))
-    c.roundRect(nx, ny, nw, nh, 4, stroke=0, fill=1)
-    q = 42 if page_url else 0
-    yy = ny + nh - 13
+    # Shop notes under the materials, in the sidebar. Specs first (how to build it), then the customer's words.
+    floor = min(tops) - 8
+    q = 40 if page_url else 0
+    # Notes stop above the link. A short note lets the link sit right under it; a long one keeps the link.
+    bottom = ay + (q + 16 if page_url else 2)
+    yy = floor
     report["notes_cut"] = False
-    spec_room = 18 + SPEC_LH * sum(len(x) for x in spec_wrapped) if specs else 0
-    if note:
-        sh.text(notes, 6, yy, T["requirements"], 8.8, bold=True)
-        yy -= 4
-        room = max(1, int((nh - 22 - spec_room) // NOTE_LH))
-        cut = len(note_lines) > room
-        for line in (note_lines[: room - 1] + [T["continued"]]) if cut else note_lines:
-            yy -= NOTE_LH
-            sh.text(notes, 6, yy, line, NOTE_PT, color=HexColor("#9A5B00") if line == T["continued"] else NAVY, width=note_w)
-        report["notes_cut"] = cut
-        yy -= 16
-    else:
-        sh.text(notes, 6, yy, f"{T['requirements']}: {T['none']}", NOTE_PT, color=MUTED, width=note_w)
-        yy -= 17
     shown_specs = 0
-    if specs:
-        sh.text(notes, 6, yy, T["specs"], 8.8, bold=True)
-        yy -= 4
-        for lines in spec_wrapped:
-            if yy - SPEC_LH * len(lines) < ny + 2:
+    if specs and yy - 12 > bottom:
+        sh.text(aside, 0, yy, T["specs"], 8.2, bold=True)
+        yy -= 3
+        for lines_ in spec_wrapped:
+            if yy - SPEC_LH * len(lines_) < bottom:
                 break
-            for n, line in enumerate(lines):
+            for n, line in enumerate(lines_):
                 yy -= SPEC_LH
-                sh.text(notes, 6 + (8 if n else 0), yy, line, SPEC_PT, color=NAVY, width=note_w - (8 if n else 0))
+                sh.text(aside, 8 if n else 0, yy, line, SPEC_PT, color=NAVY, width=note_w - (8 if n else 0))
             shown_specs += 1
+        yy -= 6
+    if note and yy - NOTE_LH > bottom:
+        sh.text(aside, 0, yy, T["requirements"], 8.2, bold=True)
+        yy -= 2
+        room_lines = max(1, int((yy - bottom) // NOTE_LH))
+        cut = len(note_lines) > room_lines
+        for line in (note_lines[: room_lines - 1] + [T["continued"]]) if cut else note_lines:
+            yy -= NOTE_LH
+            if yy < bottom:
+                break
+            sh.text(aside, 0, yy, line, NOTE_PT, color=HexColor("#9A5B00") if line == T["continued"] else NAVY, width=note_w)
+        report["notes_cut"] = cut
+    elif none_lines and yy - NOTE_LH > bottom:
+        for line in none_lines:
+            yy -= NOTE_LH
+            if yy < bottom:
+                break
+            sh.text(aside, 0, yy, line, NOTE_PT, color=MUTED, width=note_w)
     report["specs_shown"] = shown_specs
     report["specs"] = specs
-    if page_url:  # at the end of the reading line: right in English, left in Arabic
-        qx = nx + 5 if rtl else nx + nw - q - 5
-        qr(c, page_url, qx, ny + 10, q)
+    if page_url:
+        qr_y = max(ay + 2, yy - q - 10)
+        qx = ax if rtl else ax + aw - q
+        qr(c, page_url, qx, qr_y, q)
         c.setFont("Sans", 5.4)
         c.setFillColor(MUTED)
-        c.drawCentredString(qx + q / 2, ny + 4, shaped(fit(T["scan"], "Sans", 5.4, q + 24)))
+        cap = shaped(fit(T["scan"], "Sans", 5.4, aw - q - 8))
+        cap_y = qr_y + q / 2 - 2
+        (c.drawRightString if rtl else c.drawString)(ax + aw - 2 if rtl else ax + 2, cap_y, cap)
 
     # ---- footer
     fx, fy_, fw, _ = R["footer"]
     foot = R["footer"]
-    sh.text(foot, 0, fy_ + 2, T["footer"], 6.8, color=MUTED, width=fw * 0.7)
+    sh.text(foot, 0, fy_ + 2, T["assembly_foot"] if (page_pieces or shots) else T["footer"], 6.8, color=MUTED, width=fw * 0.72)
     c.setFont("Sans", 6.8)
     c.setFillColor(MUTED)
-    gen = f"{T['generated']} {(now or datetime.now(timezone.utc)).strftime('%d/%m/%Y %H:%M')} · {T['page']}"
+    page = f"1 / {total_pages}"
+    gen = f"{T['generated']} {(now or datetime.now(timezone.utc)).strftime('%d/%m/%Y %H:%M')} · {page}"
     (c.drawString if rtl else c.drawRightString)(fx if rtl else fx + fw, fy_ + 2, shaped(gen))
     sh.log.append(gen)
     c.showPage()
+    if shots:
+        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages, rtl, textures, report)
+    elif page_pieces:
+        draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages)
     c.save()
     report["materials"] = mats
     report["schedule"] = schedule

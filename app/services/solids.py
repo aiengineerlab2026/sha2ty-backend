@@ -312,3 +312,202 @@ def recess(lo, hi, depth: float = 0.008) -> mf.Manifold:
     """A finger recess to cut from a door: the box's footprint sunk `depth` into the face at the box's back."""
     lo, hi = np.asarray(lo, float), np.asarray(hi, float)
     return box([lo[0], lo[1], lo[2] - depth], [hi[0], hi[1], lo[2] + 1e-3])
+
+
+# ---- accessories and inner assemblies ----
+
+def rail(lo, hi, radius: float) -> mf.Manifold:
+    """A hanging rail across its box (along x): a round rod of `radius` on the box's centre line, carried at each end
+    by a round cup (the box's full height and depth) fixed to the board there."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    c = (lo + hi) / 2
+    cup_r = 0.5 * min(hi[1] - lo[1], hi[2] - lo[2])
+    cup_t = min(0.008, 0.1 * (hi[0] - lo[0]))
+    r = min(radius, 0.9 * cup_r)
+    rod = mf.Manifold.cylinder(hi[0] - lo[0] - 2 * cup_t + 2e-4, r, r, SEGMENTS).rotate([0, 90, 0]).translate([lo[0] + cup_t - 1e-4, c[1], c[2]])
+    cup = mf.Manifold.cylinder(cup_t, cup_r, cup_r, SEGMENTS).rotate([0, 90, 0])
+    return rod + cup.translate([lo[0], c[1], c[2]]) + cup.translate([hi[0] - cup_t, c[1], c[2]])
+
+
+def drawer_box(lo, hi, wall: float) -> mf.Manifold:
+    """A drawer's box behind its front: two sides, a back and a bottom of `wall` thickness, open at the top and the
+    front (the front is its own part)."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    t = min(wall, 0.25 * (hi[0] - lo[0]), 0.25 * (hi[2] - lo[2]))
+    left = box(lo, [lo[0] + t, hi[1], hi[2]])
+    right = box([hi[0] - t, lo[1], lo[2]], hi)
+    back = box([lo[0] + t - 1e-4, lo[1], lo[2]], [hi[0] - t + 1e-4, hi[1], lo[2] + t])
+    bottom = box([lo[0] + t - 1e-4, lo[1], lo[2] + t - 1e-4], [hi[0] - t + 1e-4, lo[1] + t, hi[2]])
+    return left + right + back + bottom
+
+
+def post(lo, hi) -> mf.Manifold:
+    """A round leg or post standing in its box (along y)."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    r = 0.5 * min(hi[0] - lo[0], hi[2] - lo[2])
+    return mf.Manifold.cylinder(hi[1] - lo[1], r, r, SEGMENTS).rotate([-90, 0, 0]).translate([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2])
+
+
+# ---- decorations as paths on a face (services/decor.py, the reading's decorations) ----
+
+GROOVE_W = (0.003, 0.012)  # a groove's width, metres: what is buildable and reads as a groove
+GROOVE_D = 0.003  # default depth; never more than PATH_MAX_CUT of the board
+PATH_MAX_CUT = 0.4
+RAISED_H = 0.003
+FLUSH = 0.0008  # an inlay / printed pattern's thickness: sunk flush into the face (no faces in one plane)
+INLAY_GAP = 0.0003
+
+
+def sample_path(points, shape: str = "line", closed: bool = False) -> np.ndarray:
+    """A decoration's points as a polyline (u, v): straight shapes as given, a curve through its points (Catmull-Rom),
+    an arc through its start, middle and end."""
+    pts = np.asarray(points, float)
+    if shape == "arc" and len(pts) >= 3:
+        a, m, b = pts[0], pts[len(pts) // 2], pts[-1]
+        d = 2 * (a[0] * (m[1] - b[1]) + m[0] * (b[1] - a[1]) + b[0] * (a[1] - m[1]))
+        if abs(d) > 1e-9:
+            ux = ((a @ a) * (m[1] - b[1]) + (m @ m) * (b[1] - a[1]) + (b @ b) * (a[1] - m[1])) / d
+            uy = ((a @ a) * (b[0] - m[0]) + (m @ m) * (a[0] - b[0]) + (b @ b) * (m[0] - a[0])) / d
+            c = np.array([ux, uy])
+            r = np.linalg.norm(a - c)
+            t0, tm, t1 = (np.arctan2(*(p - c)[::-1]) for p in (a, m, b))
+            # the way round from a to b that passes the middle point
+            span = (t1 - t0) % (2 * np.pi)
+            if not ((tm - t0) % (2 * np.pi)) <= span:
+                span -= 2 * np.pi
+            ts = t0 + np.linspace(0, 1, 32) * span
+            return np.column_stack([c[0] + r * np.cos(ts), c[1] + r * np.sin(ts)])
+    if shape == "curve" and len(pts) >= 3:
+        P = np.vstack([pts[0], pts, pts[-1]]) if not closed else np.vstack([pts[-1], pts, pts[0], pts[1]])
+        out = []
+        for i in range(1, len(P) - 2):
+            p0, p1, p2, p3 = P[i - 1], P[i], P[i + 1], P[i + 2]
+            for t in np.linspace(0, 1, 12, endpoint=False):
+                t2, t3 = t * t, t * t * t
+                out.append(0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3))
+        out.append(P[-2])
+        return np.array(out)
+    if (closed or shape == "polygon") and len(pts) >= 3:
+        return np.vstack([pts, pts[:1]])
+    return pts
+
+
+def _on_face(lo, hi, uv: np.ndarray) -> np.ndarray:
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    return np.column_stack([lo[0] + uv[:, 0] * (hi[0] - lo[0]), hi[1] - uv[:, 1] * (hi[1] - lo[1])])
+
+
+def _ccw(poly: np.ndarray) -> list[list[float]]:
+    return (poly if _signed_area(poly) >= 0 else poly[::-1]).tolist()
+
+
+def stroke(xy: np.ndarray, width: float) -> mf.CrossSection:
+    """A polyline drawn `width` wide: a rectangle per segment, round at every joint and end."""
+    parts = []
+    for p, q in zip(xy, xy[1:]):
+        d = q - p
+        length = float(np.linalg.norm(d))
+        if length < 1e-6:
+            continue
+        n = np.array([-d[1], d[0]]) / length * width / 2
+        parts.append(mf.CrossSection([_ccw(np.array([p + n, p - n, q - n, q + n]))]))
+    for p in xy:
+        parts.append(mf.CrossSection.circle(width / 2, 12).translate(p.tolist()))
+    return mf.CrossSection.batch_boolean(parts, mf.OpType.Add) if parts else mf.CrossSection()
+
+
+def region(xy: np.ndarray) -> mf.CrossSection:
+    pts = xy[:-1] if len(xy) > 3 and np.allclose(xy[0], xy[-1]) else xy
+    return mf.CrossSection([_ccw(np.asarray(pts, float))])
+
+
+def _run_out(xy: np.ndarray, lo, hi, width: float) -> np.ndarray:
+    """An open path ending on (or within a groove's width of) the face's edge runs on past it, so the cut leaves the
+    board cleanly instead of grazing its edge (a grazing cut pinches the surface to a point)."""
+    xy = xy.copy()
+    for end, prev in ((0, 1), (-1, -2)):
+        p, q = xy[end], xy[prev]
+        near = min(p[0] - lo[0], hi[0] - p[0], p[1] - lo[1], hi[1] - p[1]) <= width
+        d = p - q
+        n = float(np.linalg.norm(d))
+        if near and n > 1e-9:
+            xy[end] = p + d / n * 2 * width
+    return xy
+
+
+def path_section(lo, hi, d: dict[str, Any], width: float) -> mf.CrossSection:
+    """A decoration's outline on the face (model x, y): a filled region for a closed inlay / printed / raised area,
+    else its path drawn `width` wide."""
+    xy = _on_face(lo, hi, sample_path(d["points"], d.get("shape") or "line", bool(d.get("closed"))))
+    filled = (d.get("closed") or d.get("shape") == "polygon") and d.get("type") in ("inlay", "printed")
+    if filled and len(xy) >= 3:
+        # corners on the face's edge pushed past it: the pocket leaves through the edge instead of grazing it
+        m = 0.002
+        xy = xy.copy()
+        for axis, a, b in ((0, lo[0], hi[0]), (1, lo[1], hi[1])):
+            xy[xy[:, axis] <= a + m, axis] = a - m
+            xy[xy[:, axis] >= b - m, axis] = b + m
+        return region(xy)
+    closed = len(xy) > 2 and np.allclose(xy[0], xy[-1])
+    return stroke(xy if closed else _run_out(xy, lo, hi, width), width)
+
+
+def path_width(d: dict[str, Any], lo, hi) -> float:
+    """The groove / strip width in metres: the reading's millimetres, else the photo's measured share of the face's
+    diagonal, else a usual groove, within what reads as one (GROOVE_W)."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    if d.get("widthMm"):
+        w = float(d["widthMm"]) / 1000
+    elif d.get("widthFrac"):
+        w = float(d["widthFrac"]) * float(np.hypot(hi[0] - lo[0], hi[1] - lo[1]))
+    else:
+        w = 0.005
+    return float(np.clip(w, *GROOVE_W))
+
+
+def decorate_paths(solid: mf.Manifold, lo, hi, paths: list[dict[str, Any]]) -> tuple[mf.Manifold, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Every path decoration on the board's front face: grooves and channels cut (a V or U profile stepped, never
+    through the board), raised strips added, inlays and printed patterns sunk flush (a pocket here, their own part
+    returned to fill it). Returns (the board, what was made, the inlay parts: {section, z0, z1, decoration})."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    front, thick = float(hi[2]), float(hi[2] - lo[2])
+    made, inlays = [], []
+    grooves = [path_section(lo, hi, d, path_width(d, lo, hi) * (2.0 if d.get("type") == "channel" else 1.0))
+               for d in paths if (d.get("type") or "groove") in ("groove", "channel")]
+    cut_by = mf.CrossSection.batch_boolean(grooves, mf.OpType.Add) if grooves else None  # grooves run through the inlaid areas too
+    for d in paths:
+        kind = d.get("type") or "groove"
+        width = path_width(d, lo, hi) * (2.0 if kind == "channel" else 1.0)
+        section = path_section(lo, hi, d, width)
+        if section.is_empty():
+            continue
+        entry = {"type": kind, "shape": d.get("shape") or "line", "points": d["points"], "widthM": round(width, 4), "source": d.get("source") or "reading",
+                 "confidence": d.get("confidence"), **({"photoConfirmed": d["photoConfirmed"]} if d.get("photoConfirmed") else {})}
+        if kind in ("groove", "channel"):
+            depth = float(np.clip((d.get("depthMm") or GROOVE_D * 1000) / 1000, 0.0008, PATH_MAX_CUT * thick))
+            profile = d.get("profile") or "square"
+            steps = [(1.0, 1.0)] if profile in ("square", "flat") else [(1.0, 0.5), (0.4, 1.0)] if profile == "v" else [(1.0, 0.7), (0.7, 1.0)]
+            for share_w, share_d in steps:
+                cut = section if share_w == 1.0 else path_section(lo, hi, d, width * share_w)
+                solid = solid - mf.Manifold.extrude(cut, depth * share_d + 1e-3).translate([0, 0, front - depth * share_d])
+            entry.update(depthM=round(depth, 4), profile=profile)
+        elif kind == "raised":
+            h = float(np.clip((d.get("depthMm") or RAISED_H * 1000) / 1000, 0.001, 0.006))
+            solid = solid + mf.Manifold.extrude(section, h + 1e-4).translate([0, 0, front - 1e-4])
+            entry.update(heightM=round(h, 4))
+        else:  # inlay / printed: flush, its own material
+            solid = solid - mf.Manifold.extrude(section, FLUSH + 1e-3).translate([0, 0, front - FLUSH])
+            fill = section ^ mf.CrossSection.square([hi[0] - lo[0], hi[1] - lo[1]]).translate([lo[0], lo[1]])
+            fill = fill - cut_by if cut_by is not None else fill
+            fill = fill.offset(-INLAY_GAP, mf.JoinType.Miter).simplify(1e-4)  # a hairline inside its pocket: no face shared with the board
+            pieces = fill.decompose()
+            fill = mf.CrossSection.batch_boolean([p for p in pieces if p.area() >= 0.01 * fill.area()], mf.OpType.Add) if pieces else fill  # no slivers past a groove
+            if not fill.is_empty():
+                inlays.append({"section": fill, "z0": front - FLUSH, "z1": front, "decoration": d})
+            entry.update(flush=True)
+        made.append(entry)
+    return solid, made, inlays
+
+
+def inlay_solid(section: mf.CrossSection, z0: float, z1: float) -> mf.Manifold:
+    return mf.Manifold.extrude(section, z1 - z0).translate([0, 0, z0])

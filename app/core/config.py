@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # with the photo and a render from the photo's camera, asking for structured corrections only when discrepancies
     # remain (services/visual_review.py). Off by default: no extra paid call unless the admin turns it on.
     hybrid_vision_review: bool = False
+    # A second, targeted look (services/furniture_spec.detail): at most one call with up to 3 straightened crops,
+    # only for parts the reading says are decorated but neither it nor the photo's own lines trace. Cached per photo.
+    hybrid_detail_crops: bool = True
     generation_limit: int = 30  # Meshy calls and GPT Astra calls allowed per vendor account (each)
     meshy_api_key: SecretStr = SecretStr("")
     meshy_base_url: str = "https://api.meshy.ai/openapi/v1"

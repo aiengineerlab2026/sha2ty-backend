@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from app.services import animation, assembly, carpenter, materials, photo_tools, solids, structural
+from app.services import animation, assembly, carpenter, geometry, materials, photo_tools, solids, structural
 from app.services.generation_prompt import furniture_family
 from app.services.glb_size import write_glb
 
@@ -160,7 +160,8 @@ def write(parts: list[dict[str, Any]], assemblies: list[dict[str, Any]] | None =
             images.append({"bufferView": view(part["texture"]), "mimeType": "image/jpeg"})
             textures.append({"source": len(images) - 1, "sampler": 0})
             pbr = {**pbr, "baseColorFactor": [1, 1, 1, 1], "baseColorTexture": {"index": len(textures) - 1}}
-        material = {"name": part["name"], "pbrMetallicRoughness": pbr, **({"alphaMode": "BLEND"} if part.get("alpha", 1.0) < 1 else {})}
+        material = {"name": part["name"], "pbrMetallicRoughness": pbr, **({"alphaMode": "BLEND"} if part.get("alpha", 1.0) < 1 else {}),
+                    **({"emissiveFactor": [srgb_to_linear(c) for c in part["emissive"]]} if part.get("emissive") else {})}
         materials.append(material)
         meshes.append({"name": part["name"], "primitives": [{"attributes": {"POSITION": a0, "NORMAL": a0 + 1, "TEXCOORD_0": a0 + 2}, "indices": a0 + 3, "material": len(materials) - 1}]})
         nodes.append({"name": part["name"], "mesh": len(meshes) - 1, "extras": part["extras"]})
@@ -276,6 +277,7 @@ def build(photo: bytes, spec_doc: dict[str, Any] | None, category: str | None, k
     spec_by_id = {c["id"]: c for c in analysis.get("components") or []}
     silhouette = photo_tools.silhouette(rgb, details.get("bbox"))
     bands = line_bands(spec_by_id, rgb, details.get("bbox") or [0, 0, 1, 1])
+    geo_ctx = {"bands": bands, **photo_faces(analysis, details, rgb), "_paths": {}, "_finish": {}}
     # A part the photo does not show takes the finish of the visible part of the same structure.
     # A carcass panel the photo does not show takes the finish of a visible side or top panel; never of a trim (a plinth
     # or crown often has its own finish, and its strip in the photo takes in the floor or ceiling); else the reading's
@@ -310,49 +312,30 @@ def build(photo: bytes, spec_doc: dict[str, Any] | None, category: str | None, k
             mat = {**mat, "color": override, "texture": None, "source": "colour sample", "confidence": 0.7, "fused": "corrected against the photo"}
         if mat["source"] == "reading colour":
             fallbacks.append({"component": p["id"], "name": p["name"], "reason": mat.get("reason") or "no clean surface in the photo", "used": "reading colour"})
-        # geometry: the part's semantic shape
         if p["geometry"] == "hardware":
-            hw = p["hardware"]
-            if hw["type"] == "bar":
-                solid = solids.bar_handle(lo, hi, hw["orientation"], hw["diameter"], hw["profile"], hw["mounts"])
-            elif hw["type"] == "knob":
-                solid = solids.knob(lo, hi)
-            else:
-                solid = None  # a recess is cut into its door below, not a part of its own
             measured = (spec or {}).get("measured") or {}
             if measured.get("colour") and mat["source"] != "colour sample":
                 mat = {**mat, "color": measured["colour"], "source": "colour sample", "confidence": measured.get("confidence", 0.6)}
                 fallbacks = [f for f in fallbacks if f["component"] != p["id"]]
-            if cls == "metal" or (spec or {}).get("materialClass") == "metal":
+        if p["geometry"] in ("hardware", "rail") or p["kind"] == "track":
+            if cls == "metal" or (spec or {}).get("materialClass") == "metal" or p["geometry"] == "rail" or p["kind"] == "track":
                 finish = str((spec or {}).get("finish") or "").lower()
                 mat = {**mat, "metallic": 0.85, "roughness": 0.25 if "polish" in finish or "chrome" in finish else 0.4}
-            if solid is None:
-                recesses.append(p)
-                continue
-            decorations.append({"component": p["id"], "decoration": f"{hw['type']} handle", "method": "geometry", "orientation": hw["orientation"],
-                                "lengthM": hw["length"], "estimated": hw["estimated"]})
-        elif p["geometry"] == "frame" and p.get("opening"):
-            solid = solids.frame(lo, hi, p["opening"])
-            decorations.append({"component": p["id"], "decoration": "frame with opening", "method": "geometry"})
-        elif p["geometry"] == "pane":
-            solid = solids.box(lo, hi)
-        elif p["kind"] in ("knob", "handle") and re.search(r"\b(round|rounded|circular|semicircular|disc|knob|cylindrical)\b", f"{_words(spec or {})} {(spec or {}).get('shape') or ''}".lower()):
-            r = 0.5 * min(hi[0] - lo[0], hi[1] - lo[1])
-            solid = solids.mf.Manifold.cylinder(hi[2] - lo[2], r, r, solids.SEGMENTS).translate([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
-            decorations.append({"component": p["id"], "decoration": "round", "method": "geometry"})
-        else:
-            deco = (spec or {}).get("decoration") or "none"
-            band = bands.get((spec or {}).get("id")) if deco in ("fluted", "grooved") else None
-            if deco in ("fluted", "grooved", "recessed_panel", "raised_panel", "arched") and not p.get("mouldings") and (deco not in ("fluted", "grooved") or band):
-                region = None
-                if band:
-                    region = (np.array([lo[0], hi[1] - band["to"] * (hi[1] - lo[1]), lo[2]]), np.array([hi[0], hi[1] - band["from"] * (hi[1] - lo[1]), hi[2]]))
-                solid, made = solids.decorated(lo, hi, deco, band, region=region)
-                decorations.append({"component": p["id"], **made})
-            else:
-                solid = solids.box(lo, hi)
-                if deco in ("fluted", "grooved") and not band:
-                    decorations.append({"component": p["id"], "decoration": deco, "method": "not built", "reason": "The photo shows no regular lines on this part."})
+        if p["geometry"] == "led":
+            glow = _hex(p.get("emissive")) or [1.0, 0.89, 0.71]
+            mat = {**mat, "color": glow, "texture": None, "metallic": 0.0, "roughness": 0.5, "emissive": glow, "source": "light", "confidence": 0.6}
+            fallbacks = [f for f in fallbacks if f["component"] != p["id"]]
+        # geometry: the handler the part's semantic properties select (services/geometry.py)
+        shape = geometry.build(p, spec, geo_ctx)
+        solid = shape["solid"]
+        finish = geo_ctx["_finish"].get(p["id"])
+        sampled = [float(c) for c in mat["color"]]
+        if finish and not mat.get("texture"):  # the part's own colour is its main finish, not the whole face's mix
+            mat = {**mat, "color": _relative(sampled, finish["main"], finish["face"]), "fused": "main finish of its face"}
+        decorations += shape["decorations"]
+        if solid is None:
+            recesses.append(p)
+            continue
         if p.get("mouldings"):
             solid, made = solids.with_mouldings(solid, lo, p["hi"], [m if isinstance(m, dict) else m.model_dump() for m in p["mouldings"]])
             decorations += [{"component": p["id"], "decoration": f"{m['profile']} moulding", **m} for m in made]
@@ -363,9 +346,29 @@ def build(photo: bytes, spec_doc: dict[str, Any] | None, category: str | None, k
             "material": {k: mat.get(k) for k in ("class", "source", "confidence", "grain", "fused", "reason") if mat.get(k) is not None}, "mover_of": p.get("mover_of"), "host": p.get("host"),
             "evidence": p.get("evidence"), "frameless": p.get("frameless"), "said": said, "front_sample": bool((source_spec or {}).get("quad")) and mat["source"] in ("colour sample", "texture sample"),
             **({"hardware": {k: v for k, v in p["hardware"].items() if k not in ("x0", "x1", "y0", "y1")}} if p.get("hardware") else {}),
+            "emissive": mat.get("emissive"), "handler": shape["handler"], "compartment": p.get("compartment"), "track": p.get("track"),
+            "travel_max": p.get("travel_max"),
             "extras": {"partId": p["id"], "kind": p["kind"], "assembly": p.get("assembly"), "source": "inferred" if p["estimated"] else "observed",
-                       "generation": "procedural", **({"specId": spec["id"]} if spec else {}), **({"estimated": True} if p["estimated"] else {})},
+                       "generation": "procedural", "geometry": shape["handler"], **({"specId": spec["id"]} if spec else {}),
+                       **({"estimated": True} if p["estimated"] else {}), **({"compartment": p["compartment"]} if p.get("compartment") else {})},
         })
+        for i, inlay in enumerate(shape["inlays"]):  # an inlay / printed area: its own flush part in the pocket cut for it
+            d = inlay["decoration"]
+            colour = _hex(d.get("color")) or (_relative(sampled, d["photoRgb"], finish["face"]) if d.get("photoRgb") and finish else [max(0.0, c * 0.8) for c in mat["color"]])
+            isolid = solids.inlay_solid(inlay["section"], inlay["z0"], inlay["z1"])
+            bb = isolid.bounding_box()
+            ilo, ihi = np.array(bb[:3]), np.array(bb[3:])
+            iid = f"{p['id']}_{'region' if d.get('region') else 'inlay'}_{i + 1}"
+            built.append({
+                "name": f"{p['name']} {'finish area' if d.get('region') else 'inlay'} {i + 1}", "id": iid, "kind": "inlay", "assembly": p.get("assembly"),
+                "lo": ilo, "hi": ihi, "mesh": solids.mesh_arrays(isolid), "solid": isolid, "texture": None, "colour": colour, "alpha": 1.0,
+                "metallic": 0.85 if d.get("materialClass") == "metal" else 0.0, "roughness": 0.4, "spec": None, "estimated": False,
+                "material": {"class": d.get("materialClass") or cls, "source": "reading colour" if d.get("color") else "colour sample" if d.get("photoRgb") else "material group",
+                             "confidence": d.get("confidence") or 0.5},
+                "mover_of": None, "host": p["id"], "evidence": None, "frameless": None, "said": None, "front_sample": False, "handler": "paths",
+                "extras": {"partId": iid, "kind": "inlay", "assembly": p.get("assembly"), "source": "observed", "generation": "procedural", "host": p["id"], "geometry": "paths"},
+            })
+            decorations.append({"component": iid, "decoration": "inlay", "method": "geometry", "host": p["id"]})
     material_groups(built, fallbacks)
     for r in recesses:  # finger recesses are cut into their door (the door stays one editable part)
         host = next((b for b in built if b["id"] == r.get("host")), None)
@@ -384,8 +387,12 @@ def build(photo: bytes, spec_doc: dict[str, Any] | None, category: str | None, k
         **({"estimated": True, "naming": "estimated"} if b["estimated"] else {}),
         "material": {**b["material"], "color": "#%02X%02X%02X" % tuple(int(255 * min(max(c, 0), 1)) for c in b["colour"]),
                      "fromPhoto": b["material"].get("source") in ("texture sample", "colour sample"), "confirmed": False},
-        "generation": "procedural",
-        **({"hardware": b["hardware"], "host": b.get("host")} if b.get("hardware") else {}),
+        "generation": "procedural", "geometry": b["handler"], **({"class": "decorative"} if b["kind"] == "inlay" else {}),
+        **({"hardware": b["hardware"]} if b.get("hardware") else {}),
+        **({"host": b["host"]} if b.get("host") else {}),
+        **({"compartment": b["compartment"]} if b.get("compartment") else {}),
+        **({"track": b["track"]} if b.get("track") is not None else {}),
+        **({"light": {"color": "#%02X%02X%02X" % tuple(int(255 * c) for c in b["emissive"]), "optional": True, "wiring": False}} if b.get("emissive") else {}),
     } for i, b in enumerate(built)]
     size_m = {"width": round(W, 3), "height": round(H, 3), "depth": round(D, 3)}
     doc: dict[str, Any] = {
@@ -406,13 +413,66 @@ def build(photo: bytes, spec_doc: dict[str, Any] | None, category: str | None, k
     if pending:
         doc["pendingComponents"] = [{k: v for k, v in c.items() if k != "image"} for c in pending]
         doc["hybrid"]["complex"] = [c["id"] for c in pending]
-    doc["animation"] = motions(built, plan["assemblies"], (W, H, D))
+    if plan.get("layout"):
+        doc["layout"] = plan["layout"]
+    lights = [c for c in components if c.get("light")]
+    if lights:
+        doc["lighting"] = {"strips": [{"component": c["id"], "color": c["light"]["color"], "mountedOn": next((p.get("mounted_on") for p in plan["parts"] if p["id"] == c["id"]), None)}
+                                      for c in lights], "optional": True, "defaultOn": True,
+                           "note": "Integrated light strips are shown lit; they are optional and carry no wiring."}
+    doc["coverage"] = coverage(analysis, plan, built, pending, decorations)
+    doc["animation"] = motions(built, plan["assemblies"], (W, H, D), plan.get("layout"))
     doc["attachments"] = {f: a["component"] for a in doc["animation"]["animations"] for f in a["follow"]}
     doc["validation"] = validate(doc, family)
     doc["_pendingImages"] = {c["group"]: c["image"] for c in pending}  # popped by the caller: never stored or sent
     logger.info("Hybrid %s (assembly): %d parts, %d assemblies, %d textured, %d fallbacks, %d motions", family, len(built), len(plan["assemblies"]),
                 sum(bool(b["texture"]) for b in built), len(fallbacks), len(doc["animation"]["animations"]))
     return glb, doc
+
+
+COVERAGE = ("reconstructed", "approximate", "inferred", "unsupported", "excluded")
+
+
+def coverage(analysis: dict[str, Any], plan: dict[str, Any], built: list[dict[str, Any]], pending: list[dict[str, Any]],
+             decorations: list[dict[str, Any]]) -> dict[str, Any]:
+    """What became of every component the reading lists: reconstructed (its own geometry), approximate (built, but
+    moved, split, simplified or partly hidden), inferred (built where the photo implies it), unsupported (not built:
+    why) or excluded (deliberately not a mesh: a logical grouping, a duplicate). Each built status is checked against
+    the parts actually written to the GLB."""
+    outcomes = plan.get("outcomes") or {}
+    parts_of: dict[str, list[str]] = {}
+    for b in built:
+        for owner in {(b.get("spec") or {}).get("id"), b.get("mover_of"), b.get("assembly")} - {None, "carcass"}:
+            parts_of.setdefault(owner, []).append(b["id"])  # a logical door is the parts it is made of
+    by_host = {d["component"]: d for d in decorations if d.get("method") == "not built"}
+    sent = {c["specId"]: c for c in pending}
+    rows = []
+    for c in analysis.get("components") or []:
+        cid = c["id"]
+        o = dict(outcomes.get(cid) or {})
+        parts = sorted({*parts_of.get(cid, []), *(o.pop("parts", None) or [])} & {b["id"] for b in built}) or parts_of.get(cid, [])
+        if cid in sent:
+            o = {"status": "approximate", "reason": "complex shape: generated on its own by the mesh provider" if sent[cid].get("status") == "generated"
+                 else "complex shape: a placeholder until its own mesh is generated"}
+        elif not o:
+            if parts:
+                o = {"status": "reconstructed"}
+            elif c.get("logical") or any(x.get("assembly") == cid for x in analysis.get("components") or []):
+                o = {"status": "excluded", "reason": "a grouping of other parts (no mesh of its own)"}
+            else:
+                o = {"status": "unsupported", "reason": "no geometry was made for it"}
+        if o["status"] in ("reconstructed", "approximate", "inferred") and not parts and cid not in sent:
+            o = {"status": "unsupported", "reason": f"expected {o['status']}, but no part of it is in the model"}
+        deco = next((by_host[p] for p in parts if p in by_host), None)
+        if deco and o["status"] == "reconstructed":
+            o = {"status": "approximate", "reason": f"its {deco['decoration']} decoration is not built: {deco['reason']}"}
+        rows.append({"component": cid, "name": c.get("name"), "kind": c.get("kind"), **o, "parts": parts,
+                     "visibility": c.get("visibility") or "visible"})
+    counts = {s: sum(r["status"] == s for r in rows) for s in COVERAGE}
+    added = [b["id"] for b in built if not b.get("spec") and b["kind"] not in ("inlay",)]
+    return {"version": 1, "components": rows, "counts": counts, "detected": len(rows), "built": len(built),
+            "inferredParts": added, "truncated": bool(analysis.get("truncated")),
+            **({"note": "The photo reading listed more components than it could return; some may be missing."} if analysis.get("truncated") else {})}
 
 
 HARDWARE_KINDS = ("handle", "knob")
@@ -436,7 +496,8 @@ def material_groups(built: list[dict[str, Any]], fallbacks: list[dict[str, Any]]
     def weak(b):
         return not b["front_sample"] or b["kind"] == "door_frame" or (b["material"].get("confidence") or 0) < 0.5
 
-    special = lambda b: b.get("hardware") or b["kind"] in HARDWARE_KINDS + TRIM_KINDS + ("mirror", "glass") or b["material"].get("class") in ("metal", "mirror", "glass")  # noqa: E731
+    special = lambda b: b.get("hardware") or b.get("emissive") or b["kind"] in HARDWARE_KINDS + TRIM_KINDS + ("mirror", "glass", "inlay", "hanging_rail", "track", "led_strip") \
+        or b["material"].get("class") in ("metal", "mirror", "glass")  # noqa: E731
     anchors = [b for b in built if not special(b) and not weak(b) and b.get("said")]
     for b in built:
         b["material"]["group"] = b["id"]
@@ -510,7 +571,8 @@ def measure_hardware(analysis: dict[str, Any], details: dict[str, Any], rgb: np.
 MOVING_KINDS = ("door", "sliding_door", "drawer_front", "door_frame")
 
 
-def motions(built: list[dict[str, Any]], assemblies: list[dict[str, Any]], size: tuple[float, float, float]) -> dict[str, Any]:
+def motions(built: list[dict[str, Any]], assemblies: list[dict[str, Any]], size: tuple[float, float, float],
+            layout: dict[str, Any] | None = None) -> dict[str, Any]:
     """One movement per movable assembly (a door, a drawer, a mirrored door: its frame moves and its pane, decorations
     and hardware go with it), written at build time.
 
@@ -557,22 +619,48 @@ def motions(built: list[dict[str, Any]], assemblies: list[dict[str, Any]], size:
                 else:
                     motion["hinge"] = "left" if cx < 0 else "right"
                 notes.append("Hinge side not visible: set from the door's place in its row.")
-        if motion["type"] == "slide" and motion.get("direction") in (None, "none", "front"):
+        chosen = motion.get("direction") not in (None, "none", "front")
+        if motion["type"] == "slide" and not chosen:
             motion["direction"] = "front" if kind == "drawer_front" or b["kind"] == "drawer_front" else "right" if (b["lo"][0] + b["hi"][0]) / 2 < 0 else "left"
         if motion["type"] == "slide" and motion["direction"] in ("left", "right"):
-            motion["travel"] = max(0.05, ((b["hi"][0] - b["lo"][0]) - 0.04) / W)
+            free = _slide_room(b, built, W)
+            if not chosen and free[motion["direction"]] < 0.05 <= free["left" if motion["direction"] == "right" else "right"]:
+                motion["direction"] = "left" if motion["direction"] == "right" else "right"
+            travel = min((b["hi"][0] - b["lo"][0]) - 0.04, free[motion["direction"]])
+            if travel < 0.05:
+                notes.append("Its track leaves almost no room to slide: a short travel is set.")
+            motion["travel"] = max(0.05, travel) / W
+        elif motion["type"] == "slide" and b.get("travel_max"):
+            motion["travel"] = float(b["travel_max"]) / D  # a drawer runs out on its box, not past it
         entry = animation._entry({"id": b["id"], "box": [b["lo"].tolist(), b["hi"].tolist()]}, motion, whole, spec.get("name") or b["name"], spec.get("nameAr") or None, "assembly")
         entry["follow"] = follow
         notes += [i for i in entry["issues"] if not i.startswith("The hinge side was not detected")]
         entry["issues"] = []  # nothing here is a defect: the movement is set, editable, and checked for collisions
         entry["notes"] = notes
         entry["enabled"] = True
+        if motion.get("openFraction") is not None:  # as photographed (a door half open): kept apart, the model stays closed
+            entry["authored"] = {"openFraction": round(float(np.clip(motion["openFraction"], 0, 1)), 3), "source": "photo"}
+        if b.get("track") is not None:
+            entry["track"] = b["track"]
         if float(motion.get("confidence") or 0) < 0.4 or notes:
             entry["uncertain"] = True
             uncertain.append(entry["label"])
         entries.append(entry)
     return {"version": 1, "movable": bool(entries), "animations": entries, "flagged": [], "source": "assembly", "authoritative": True,
             **({"uncertain": uncertain} if uncertain else {})}
+
+
+def _slide_room(b: dict[str, Any], built: list[dict[str, Any]], W: float) -> dict[str, float]:
+    """How far a sliding door can run each way on its own track: to the next door on the same track or the end of
+    the track (doors on other tracks pass it)."""
+    tracks = [o for o in built if o["kind"] == "track"]
+    x0 = min((float(o["lo"][0]) for o in tracks), default=-W / 2)
+    x1 = max((float(o["hi"][0]) for o in tracks), default=W / 2)
+    same = [o for o in built if o is not b and o.get("mover_of") and o.get("track") is not None and o.get("track") == b.get("track")]
+    lo, hi = float(b["lo"][0]), float(b["hi"][0])
+    left = lo - max([x0] + [float(o["hi"][0]) for o in same if float(o["hi"][0]) <= lo + 0.01])
+    right = min([x1] + [float(o["lo"][0]) for o in same if float(o["lo"][0]) >= hi - 0.01]) - hi
+    return {"left": max(0.0, left), "right": max(0.0, right)}
 
 
 def line_bands(spec_by_id: dict[str, dict[str, Any]], rgb: np.ndarray, obj: list[float]) -> dict[str, dict[str, Any]]:
@@ -594,6 +682,35 @@ def line_bands(spec_by_id: dict[str, dict[str, Any]], rgb: np.ndarray, obj: list
         if twin:
             found[c["id"]] = {**twin, "fromSibling": True}
     return found
+
+
+def photo_faces(analysis: dict[str, Any], details: dict[str, Any], rgb: np.ndarray) -> dict[str, Any]:
+    """The photo's decoration lines and finish areas on a component's straightened face (services/decor.py), its
+    mounted hardware, panes and the reading's excluded regions masked out; each face straightened once."""
+    from app.services import decor
+
+    comps = analysis.get("components") or []
+    obj = details.get("bbox")
+    faces: dict[str, Any] = {}
+
+    def face(spec: dict[str, Any]):
+        sid = spec.get("id")
+        if sid not in faces:
+            quad = materials.quad_of(spec, obj) if spec.get("quad") else None
+            mounted = [o for o in comps if o is not spec and (o.get("assembly") == sid or any(r.get("target") == sid for r in o.get("relations") or []))
+                       and (assembly.kind_of(o) in HARDWARE_KINDS + ("mirror", "glass") or any(w in _words(o) for w in HANDLE_WORDS))]
+            excl = [{"quad": q} for q in (materials.quad_of(o, obj) for o in mounted) if q] + list(analysis.get("exclusions") or [])
+            f, valid = decor.face_of(rgb, quad, excl) if quad else (None, None)
+            faces[sid] = {"face": f, "valid": valid, "lines": decor.detect(f, valid) if f is not None else []}
+        return faces[sid]
+
+    return {"lines": lambda spec: face(spec)["lines"],
+            "regions": lambda spec, lines: decor.finishes(face(spec)["face"], face(spec)["valid"], lines) if face(spec)["face"] is not None else None}
+
+
+def _relative(colour: list[float], rgb: list[float], ref: list[float]) -> list[float]:
+    """A finish area's colour: the part's sampled colour scaled as the photo's area differs from the whole face."""
+    return [float(np.clip(c * (a + 0.02) / (r + 0.02), 0, 1)) for c, a, r in zip(colour, rgb, ref)]
 
 
 def pending_components(analysis: dict[str, Any], details: dict[str, Any], rgb: np.ndarray, size: tuple[float, float, float]) -> list[dict[str, Any]]:
@@ -725,7 +842,53 @@ def validate(doc: dict[str, Any], family: str) -> dict[str, Any]:
 # ---- the visual correction loop: build, compare with the photo, adjust the assembly, keep the best ----
 
 MAX_ROUNDS = 2  # each round is one deterministic rebuild (about a second): never a regeneration, never an AI call
-CORRECTION_OPS = ("remove", "front_extent", "plinth_height", "frame_border", "recolour")
+CORRECTION_OPS = ("remove", "front_extent", "plinth_height", "frame_border", "recolour",
+                  # structural: the assembly graph itself
+                  "compartment_boundary", "divider_endpoint", "shelf_span", "shelf_height", "drawer_position", "reassign",
+                  "add_component", "sliding_coverage", "decoration_path", "material_region")
+RECT_OPS = ("front_extent", "compartment_boundary", "shelf_height", "drawer_position", "sliding_coverage")
+ADDABLE = ("shelf", "divider", "drawer_front", "hanging_rail", "led_strip", "handle", "knob")
+
+
+def _rect_ok(r) -> bool:
+    return isinstance(r, list) and len(r) == 4 and all(isinstance(v, (int, float)) and -0.05 <= v <= 1.05 for v in r) and r[0] < r[2] and r[1] < r[3]
+
+
+def check_correction(c: dict[str, Any], ids: set[str]) -> dict[str, Any] | None:
+    """A correction reduced to its well-formed fields, or None (unknown operation or part, values out of range).
+    The one gate for the visual check's own corrections and a vision review's."""
+    if not isinstance(c, dict) or c.get("op") not in CORRECTION_OPS:
+        return None
+    op, cid = c["op"], c.get("component")
+    if op == "add_component":
+        ok = isinstance(cid, str) and re.fullmatch(r"[a-z0-9_]{2,48}", cid) is not None and cid not in ids and c.get("kind") in ADDABLE and _rect_ok(c.get("rect"))
+    elif cid not in ids:
+        return None
+    elif op == "remove":
+        ok = c.get("kind") in ("crown_trim", "plinth")
+    elif op in RECT_OPS:
+        ok = _rect_ok(c.get("rect")) and (op != "sliding_coverage" or c.get("track") is None or c["track"] in (0, 1, 2))
+    elif op == "plinth_height":
+        ok = isinstance(c.get("height"), (int, float)) and 0 < c["height"] < 0.3
+    elif op == "frame_border":
+        ok = isinstance(c.get("border"), (int, float)) and 0 <= c["border"] <= 0.15
+    elif op == "recolour":
+        ok = _hex(c.get("color")) is not None
+    elif op in ("divider_endpoint", "shelf_span"):
+        ok = isinstance(c.get("endsAt"), list) and 0 < len(c["endsAt"]) <= 2 and all(x is None or x in ids for x in c["endsAt"])
+    elif op == "reassign":
+        ok = any(isinstance(c.get(k), str) and c[k] for k in ("compartment", "assembly", "host"))
+    elif op == "decoration_path":
+        ok = isinstance(c.get("decorations"), list) and 0 < len(c["decorations"]) <= 12
+    elif op == "material_region":
+        ok = isinstance(c.get("materialRegions"), list) and 0 < len(c["materialRegions"]) <= 8
+    else:
+        ok = False
+    if not ok:
+        return None
+    keep = ("op", "component", "kind", "rect", "height", "border", "color", "reason", "endsAt", "compartment", "assembly", "host", "track", "name",
+            "decorations", "materialRegions", "full_height")
+    return {k: v for k, v in c.items() if k in keep}
 
 
 def apply_corrections(analysis: dict[str, Any], corrections: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -740,8 +903,57 @@ def apply_corrections(analysis: dict[str, Any], corrections: list[dict[str, Any]
     applied = []
     for c in corrections:
         op, cid = c.get("op"), c.get("component")
-        target = comps.get(cid or "")
-        if op == "remove":
+        target = comps.get(cid or "") or comps.get(str(cid or "").split("__")[0])  # a piece of a split board: its board
+        if op in ("compartment_boundary", "shelf_height", "drawer_position") and target is not None and _rect_ok(c.get("rect")):
+            target["frontRect"] = [float(np.clip(v, -0.02, 1.02)) for v in c["rect"]]
+        elif op == "sliding_coverage" and target is not None and _rect_ok(c.get("rect")):
+            target["frontRect"] = [float(np.clip(v, -0.02, 1.02)) for v in c["rect"]]
+            if c.get("track") is not None:
+                target["track"] = int(c["track"])
+        elif op in ("divider_endpoint", "shelf_span") and target is not None and c.get("endsAt"):
+            target["endsAt"] = [x if x in comps else None for x in c["endsAt"]]
+        elif op == "reassign" and target is not None:
+            for k in ("compartment", "assembly"):
+                if c.get(k):
+                    target[k] = c[k]
+            if c.get("host"):
+                target["relations"] = [r for r in target.get("relations") or [] if r.get("type") not in ("attached_to", "on")] + [{"type": "attached_to", "target": c["host"]}]
+        elif op == "add_component" and target is None and cid and _rect_ok(c.get("rect")) and c.get("kind") in ADDABLE:
+            new = {"id": cid, "name": c.get("name") or cid.replace("_", " "), "kind": c["kind"], "frontRect": [float(v) for v in c["rect"]],
+                   "visibility": "visible", "confidence": 0.5, "evidence": "visual correction", "relations": []}
+            if c.get("compartment"):
+                new["compartment"] = c["compartment"]
+            out["components"].append(new)
+            comps[cid] = new
+        elif op == "decoration_path" and target is not None and c.get("decorations"):
+            from pydantic import ValidationError
+
+            from app.services.mesh_analysis import Decoration
+
+            decos = []
+            for d in c["decorations"]:
+                try:
+                    decos.append(Decoration.model_validate(d).model_dump(exclude_none=True))
+                except ValidationError:  # a malformed path is dropped, the rest kept
+                    continue
+            if not decos:
+                continue
+            target["decorations"] = decos
+        elif op == "material_region" and target is not None and c.get("materialRegions"):
+            from pydantic import ValidationError
+
+            from app.services.mesh_analysis import MaterialRegion
+
+            regions = []
+            for r in c["materialRegions"]:
+                try:
+                    regions.append(MaterialRegion.model_validate(r).model_dump(exclude_none=True))
+                except ValidationError:
+                    continue
+            if not regions:
+                continue
+            target["materialRegions"] = regions
+        elif op == "remove":
             kind = c.get("kind") or (target or {}).get("kind")
             if kind == "crown_trim":
                 design["topTrim"] = {"type": "none", "height": 0, "confidence": 1.0, "evidence": "visual correction: not in the photo"}
@@ -771,9 +983,13 @@ def apply_corrections(analysis: dict[str, Any], corrections: list[dict[str, Any]
 
 
 def _score(vc: dict[str, Any]) -> float:
-    """How closely the model matches its photo: part overlap, the reference-view outline, fewer discrepancies."""
+    """How closely the model matches its photo: part overlap, the reference-view outline, fewer discrepancies, and
+    the assembly graph against the reading's (a component missing costs more than a board the photo implies)."""
     sil = (vc.get("silhouette") or {}).get("iou") or 0.0
-    return float(vc.get("meanIoU") or 0.0) + 0.5 * sil - 0.03 * len(vc.get("issues") or [])
+    graph = vc.get("structure") or {}
+    structural = 0.05 * len(graph.get("missing") or []) + 0.01 * len(graph.get("unexpected") or []) \
+        + 0.03 * sum(1 for e in graph.get("ends") or [] if not e["agrees"])
+    return float(vc.get("meanIoU") or 0.0) + 0.5 * sil - 0.03 * len(vc.get("issues") or []) - structural
 
 
 def _candidate(photo: bytes, spec_doc: dict[str, Any], category, kind, mode, size) -> tuple[bytes | None, dict[str, Any], dict[str, Any] | None]:
@@ -808,7 +1024,8 @@ def refine(photo: bytes, spec_doc: dict[str, Any], category, kind, mode, size, c
            corrections: list[dict[str, Any]], source: str) -> tuple[tuple[bytes, dict[str, Any], dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """One correction round: the corrections applied to the reading, the model rebuilt and compared again; kept only
     when it matches the photo better and breaks nothing. ((glb, doc, check), spec used, round log)."""
-    analysis, applied = apply_corrections(spec_doc["analysis"], [c for c in corrections if c.get("op") in CORRECTION_OPS])
+    ids = {c["id"] for c in spec_doc["analysis"].get("components") or []} | {c["id"] for c in current[1].get("components") or []}
+    analysis, applied = apply_corrections(spec_doc["analysis"], [v for v in (check_correction(c, ids) for c in corrections) if v])
     log: dict[str, Any] = {"source": source, "corrections": applied, "before": round(_score(current[2]), 3)}
     if not applied:
         return current, spec_doc, {**log, "accepted": False, "reason": "nothing applicable"}

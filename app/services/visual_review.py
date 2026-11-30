@@ -21,50 +21,59 @@ from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
-SCHEMA = {
-    "type": "object",
-    "properties": {"corrections": {"type": "array", "items": {"type": "object", "properties": {
-        "op": {"type": "string", "enum": ["remove", "front_extent", "plinth_height", "frame_border", "recolour"]},
-        "component": {"type": "string", "description": "A component id from the list"},
-        "kind": {"type": "string"},
-        "rect": {"type": "array", "items": {"type": "number"}, "description": "front_extent: [left, top, right, bottom] as fractions of the straightened front"},
-        "height": {"type": "number", "description": "plinth_height: a fraction of the front's height"},
-        "border": {"type": "number", "description": "frame_border: metres"},
-        "color": {"type": "string", "description": "recolour: #RRGGBB as the photo shows the finish"},
-        "reason": {"type": "string"}}, "required": ["op", "component", "reason"]}}},
-    "required": ["corrections"],
-}
+def _schema() -> dict[str, Any]:
+    from app.services.hybrid import ADDABLE, CORRECTION_OPS
+    from app.services.mesh_analysis import DECORATION_SCHEMA
+
+    return {
+        "type": "object",
+        "properties": {"corrections": {"type": "array", "items": {"type": "object", "properties": {
+            "op": {"type": "string", "enum": list(CORRECTION_OPS)},
+            "component": {"type": "string", "description": "A component id from the list (add_component: a new id)"},
+            "kind": {"type": "string", "description": f"remove: crown_trim / plinth; add_component: one of {', '.join(ADDABLE)}"},
+            "rect": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] as fractions of the straightened front"},
+            "height": {"type": "number", "description": "plinth_height: a fraction of the front's height"},
+            "border": {"type": "number", "description": "frame_border: metres"},
+            "color": {"type": "string", "description": "recolour: #RRGGBB as the photo shows the finish"},
+            "endsAt": {"type": "array", "items": {"type": ["string", "null"]}, "description": "divider_endpoint / shelf_span: the part ids its two ends meet"},
+            "compartment": {"type": "string"}, "assembly": {"type": "string"}, "host": {"type": "string"},
+            "track": {"type": "integer", "description": "sliding_coverage: 0 = front track"},
+            "name": {"type": "string"},
+            "decorations": {"type": "array", "items": DECORATION_SCHEMA},
+            "materialRegions": {"type": "array", "items": {"type": "object", "properties": {
+                "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "color": {"type": "string"}, "materialClass": {"type": "string"}}}},
+            "reason": {"type": "string"}}, "required": ["op", "component", "reason"]}}},
+        "required": ["corrections"],
+    }
+
 
 PROMPT = """The first image is a photo of a piece of furniture; the second is a 3D model rebuilt from it, rendered from
 about the same camera. The model's parts: {parts}
 Differences an automatic check could not settle: {issues}
-Give only corrections the PHOTO clearly supports, as structured operations on the listed parts:
+Give only corrections the PHOTO clearly supports, as structured operations on the listed parts (rectangles are
+[left, top, right, bottom] fractions of the straightened front):
 - remove: a trim (crown_trim or plinth) the model has but the photo does not show.
-- front_extent: a door or drawer whose top / bottom / sides differ from the photo (fractions of the front face).
+- front_extent / drawer_position / shelf_height / compartment_boundary: a part whose place differs from the photo.
+- divider_endpoint / shelf_span: the parts a partition's or shelf's two ends actually meet (endsAt).
+- sliding_coverage: what a sliding door covers when shut (rect) and its track.
+- reassign: a part in the wrong compartment, door or drawer (compartment / assembly / host).
+- add_component: a shelf, divider, drawer, rail, light strip or handle the photo clearly shows and the model lacks.
+- decoration_path: a part's decorative lines (points as fractions of that part's face); material_region: an area
+  of a part's face in another finish (polygon, #RRGGBB).
 - plinth_height, frame_border (a mirror door's frame width in metres), recolour (#RRGGBB of the finish).
-Never invent parts or decorations. An empty list when the model already matches."""
+Never invent what the photo does not show (never the inside behind a shut door). An empty list when the model
+already matches."""
 
 
 def validate(raw: str | None, ids: set[str]) -> list[dict[str, Any]]:
     """The model's answer reduced to well-formed corrections on known parts (anything else is dropped)."""
+    from app.services.hybrid import check_correction
+
     try:
         items = (json.loads(raw or "{}") or {}).get("corrections") or []
     except (ValueError, AttributeError):
         return []
-    out = []
-    for c in items[:12]:
-        if not isinstance(c, dict) or c.get("component") not in ids:
-            continue
-        op = c.get("op")
-        ok = (op == "remove" and c.get("kind") in ("crown_trim", "plinth")) \
-            or (op == "front_extent" and isinstance(c.get("rect"), list) and len(c["rect"]) == 4 and all(isinstance(v, (int, float)) and -0.05 <= v <= 1.05 for v in c["rect"])
-                and c["rect"][0] < c["rect"][2] and c["rect"][1] < c["rect"][3]) \
-            or (op == "plinth_height" and isinstance(c.get("height"), (int, float)) and 0 < c["height"] < 0.3) \
-            or (op == "frame_border" and isinstance(c.get("border"), (int, float)) and 0 <= c["border"] <= 0.15) \
-            or (op == "recolour" and isinstance(c.get("color"), str) and len(c["color"]) == 7 and c["color"].startswith("#"))
-        if ok:
-            out.append({k: v for k, v in c.items() if k in ("op", "component", "kind", "rect", "height", "border", "color", "reason")})
-    return out
+    return [v for v in (check_correction(c, ids) for c in items[:12]) if v]
 
 
 async def maybe_review(request: Request, settings, photo: bytes, mime: str, spec_doc: dict[str, Any], category: str | None, kind: str | None,
@@ -89,7 +98,7 @@ async def maybe_review(request: Request, settings, photo: bytes, mime: str, spec
                {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(photo).decode('ascii')}"},
                {"type": "input_image", "image_url": f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"}]
     try:
-        raw = await vision.ask_json(content, SCHEMA, "visual_review", settings, vision.client_for(request.app.state, model), model)
+        raw = await vision.ask_json(content, _schema(), "visual_review", settings, vision.client_for(request.app.state, model), model)
     except Exception as exc:  # optional: the model stands as it is
         logger.warning("Visual review failed: %s", str(exc)[:200])
         doc["visionReview"] = {"called": True, "error": str(exc)[:200]}

@@ -27,9 +27,9 @@ class Dimensions(BaseModel):
     """Overall size in metres (width × height × depth)."""
 
     model_config = ConfigDict(extra="forbid")
-    width: float = Field(gt=0, le=50)
-    height: float = Field(gt=0, le=50)
-    depth: float = Field(gt=0, le=50)
+    width: float = Field(gt=0)
+    height: float = Field(gt=0)
+    depth: float = Field(gt=0)
 
 
 MaterialUnit = Literal["m", "m2", "m3", "sheet", "kg", "l"]
@@ -81,6 +81,8 @@ class MaterialEdit(BaseModel):
     roughness: float | None = Field(default=None, ge=0, le=1)
     metalness: float | None = Field(default=None, ge=0, le=1)
     tile: float | None = Field(default=None, gt=0, le=50)
+    # An uploaded image: "tile" repeats it, "stretch" covers each face once. Absent on a library fabric or wood.
+    fit: Literal["tile", "stretch"] | None = None
     mapping: Literal["uv", "box"] | None = None
     normalUrl: str | None = Field(default=None, max_length=2000)
     material: PartMaterial | None = None

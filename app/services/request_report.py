@@ -1,7 +1,7 @@
 """Shared drawing helpers of the request work order (services/work_order.py): the Cairo fonts, Arabic shaping, text
 fitting and wrapping, the Sha2ty logo, dates and money, and the names of boards and finishes (a structural board and
-its surface kept apart: MDF with a walnut veneer is never "walnut"). The report itself is one A4 landscape page,
-built by work_order.build; the old multi-page report (overview, checks, views, close-ups and cutting list) is gone.
+its surface kept apart: MDF with a walnut veneer is never "walnut"). The report is A4 landscape, built by
+work_order.build: one assembly page, and further pages of component drawings when the piece needs them.
 """
 
 from __future__ import annotations

@@ -36,10 +36,10 @@ class ViewPart(BaseModel):
     quantity: int = Field(default=1, ge=1, le=1000)
     material: str | None = Field(default=None, max_length=120)
     color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
-    width: float = Field(ge=0, le=10_000)
-    height: float = Field(ge=0, le=10_000)
-    depth: float = Field(ge=0, le=10_000)
-    thickness: float = Field(ge=0, le=10_000)
+    width: float = Field(ge=0)
+    height: float = Field(ge=0)
+    depth: float = Field(ge=0)
+    thickness: float = Field(ge=0)
     # Distances from the compartment's inside faces (added parts): top, bottom, left, right, front, back.
     offsets: dict[str, float] | None = None
     shown: bool = True  # labelled in the opened picture
@@ -134,12 +134,33 @@ class WorkSpec(BaseModel):
     extra: float | None = None
 
 
+class WorkDetail(BaseModel):
+    """A size the component's picture shows end-on (its thickness), written beside the drawing."""
+
+    label: Literal["thickness"]
+    value: float = Field(ge=0, le=100_000)
+    unit: Literal["mm"] = "mm"
+
+
+class WorkComponent(BaseModel):
+    """One cut component drawn in place (frontend captureViews componentShots): the whole model, this piece highlighted,
+    and its own sizes as data on that picture."""
+
+    ref: str = Field(max_length=20)
+    url: str = Field(max_length=1000)
+    width: int = Field(ge=16, le=8000)
+    height: int = Field(ge=16, le=8000)
+    dims: list[WorkDim] = Field(default_factory=list, max_length=20)
+    detail: WorkDetail | None = None
+
+
 class WorkOrder(BaseModel):
     complexity: Literal["simple", "medium", "complex"]
     specs: list[WorkSpec] = Field(default_factory=list, max_length=200)
     views: list[WorkView] = Field(min_length=1, max_length=4)
     appearance_url: str | None = Field(default=None, max_length=1000)
     schedule: list[WorkRow] = Field(default_factory=list, max_length=500)
+    components: list[WorkComponent] = Field(default_factory=list, max_length=500)
 
 
 class DesignViews(BaseModel):
@@ -206,7 +227,7 @@ def spec_from_version(design: dict[str, Any], version: dict[str, Any], part_ids:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Choose at least one part of this model." if not part_ids else f"Unknown parts: {', '.join(unknown[:5])}")
     wanted = set(part_ids) if part_ids is not None else set(names)
     materials = [
-        {"part": names.get(part, part), "part_id": part, **{k: v for k, v in edit.items() if k in ("color", "mapUrl", "tile", "mapping", "roughness", "metalness", "material")}}
+        {"part": names.get(part, part), "part_id": part, **{k: v for k, v in edit.items() if k in ("color", "mapUrl", "tile", "fit", "mapping", "roughness", "metalness", "material")}}
         for part, edit in (item.get("material_edits") or {}).items()
         if part not in removed
     ]
@@ -340,7 +361,8 @@ async def request_implementation(design_id: UUID, body: RequestBody, request: Re
 
 
 def check_views(views: DesignViews) -> None:
-    work = [v.url for v in views.work_order.views] + ([views.work_order.appearance_url] if views.work_order.appearance_url else []) if views.work_order else []
+    wo = views.work_order
+    work = [v.url for v in wo.views] + [c.url for c in wo.components] + ([wo.appearance_url] if wo.appearance_url else []) if wo else []
     if not all(u.startswith(file_prefixes(get_settings())) and ".." not in u and len(u) <= 1000 for u in (views.closed_url, views.open_url, *views.detail_urls, *work, *([u for u in (views.pictures_url, views.ortho_url) if u]))):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The model views must be uploaded to Sha2ty first.")
 

@@ -112,6 +112,7 @@ def test_broken_geometry_is_found_and_repaired_without_changing_the_design(built
     glb, doc = built
     d, b = read_glb(glb)
     views = _views(d, b)
+    own = len(doc["components"])
 
     def prim(name):
         node = next(n for n in d["nodes"] if n.get("name") == name)
@@ -139,7 +140,7 @@ def test_broken_geometry_is_found_and_repaired_without_changing_the_design(built
     for what in ("Door 1: was inside out", "Door 2: had invalid normals", "Door 3: had invalid texture", "was 8.0 mm off flat; rebuilt", "copy was removed"):
         assert what in repairs, what
     assert report["validation"]["ok"], report["validation"]["errors"]
-    assert "door_4_copy" not in nodes_by_part(fixed) and len(report["components"]) == 14
+    assert "door_4_copy" not in nodes_by_part(fixed) and len(report["components"]) == own
     again, second = model_validation.validate_and_repair(fixed, report)
     assert not second["validation"]["repairs"]  # repairs are idempotent
     top = trimesh.load(io.BytesIO(fixed), file_type="glb", force="scene").geometry
