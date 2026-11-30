@@ -82,7 +82,7 @@ L: dict[str, dict[str, str]] = {
         "board": "Board", "solid": "Solid wood", "paint": "Paint", "fabric": "Upholstery fabric", "glass": "Glass / mirror", "metal": "Metal",
         "original": "As designed (model finish)", "callouts": "Not drawn for space:", "est": "estimated", "set": "set",
         "id_s": "#", "per_s": "Per", "total_s": "Total", "mat_s": "Mat.", "qty_col": "Qty",
-        "width": "Width", "height": "Height", "depth": "Depth", "model_size": "Model as drawn",
+        "width": "Width", "height": "Height", "depth": "Depth", "model_size": "Model as drawn", "sized_apart": "Each side set on its own", "cross": "Section", "measures": "Measurements",
         "unknown_type": "Material type not specified", "surface": "Surface", "finish_colour": "Finish colour", "surface_pattern": "Surface pattern",
         "board_tbd": "board and thickness to specify", "chosen_mm": "chosen material: {mm} mm",
         "specs": "Construction details", "confirmed": "Customer's choice", "estimated_tag": "Estimated from the photo — confirm with the customer",
@@ -111,7 +111,7 @@ L: dict[str, dict[str, str]] = {
         "board": "ألواح", "solid": "خشب طبيعي", "paint": "دهان", "fabric": "قماش تنجيد", "glass": "زجاج / مرآة", "metal": "معدن",
         "original": "كما في التصميم", "callouts": "غير مرسوم لضيق المساحة:", "est": "تقديري", "set": "طقم",
         "id_s": "#", "per_s": "لكل", "total_s": "الكل", "mat_s": "خامة", "qty_col": "العدد",
-        "width": "العرض", "height": "الارتفاع", "depth": "العمق", "model_size": "مقاس النموذج",
+        "width": "العرض", "height": "الارتفاع", "depth": "العمق", "model_size": "مقاس النموذج", "sized_apart": "كل ضلع بمقاسه", "cross": "المقطع", "measures": "المقاسات",
         "unknown_type": "نوع الخامة غير محدد", "surface": "التشطيب", "finish_colour": "لون التشطيب", "surface_pattern": "نقشة السطح",
         "board_tbd": "اللوح والسُمك يُحددان", "chosen_mm": "الخامة المختارة: {mm} مم",
         "specs": "مواصفات التنفيذ", "confirmed": "اختيار العميل", "estimated_tag": "تقديري من الصورة — يُؤكد مع العميل",
@@ -245,11 +245,12 @@ class DimLayout:
         self.exts: list[LineString] = []
         self.placed: list[Placed] = []
         self.callouts: list[Callout] = []
+        self.unplaced: list[dict[str, Any]] = []
 
     def _free(self, label: Polygon, line: LineString, exts: list[LineString], outside: bool, chain_lines: list[LineString]) -> bool:
         if not self.panel.contains(label) or not self.panel.contains(line):
             return False
-        grown = label.buffer(5.0 if self.roomy else 1.2)
+        grown = label.buffer(4.0 if self.roomy else 1.2)
         if any(grown.intersects(o) for o in self.labels):
             return False
         if any(label.intersects(l) for l in self.lines) or any(line.intersects(o) for o in self.labels):
@@ -270,9 +271,15 @@ class DimLayout:
         tw = pdfmetrics.stringWidth(shaped(text), "Sans-Bold", size) + 4
         th = size * 1.3
         inside = d.get("placement") == "inside"
-        # on the part: into it first (n points away from the drawing's centre), on its edge, a little out at most
-        # (a tall door's width may sit well inside it: further inward steps before ever leaving the part)
-        lanes = [(-1, 6.0), (-1, 12.0), (+1, 0.0), (-1, 18.0), (+1, 6.0), (-1, 24.0), (-1, 34.0), (-1, 46.0), (-1, 60.0), (-1, 78.0)] if inside else [(+1, FIRST_LANE + LANE * k) for k in range(start_lane, start_lane + 9)]
+        # Component cards step each lane by the label itself. The assembly keeps its fixed lanes.
+        step = max(th + 6, 12) if self.roomy else LANE
+        if self.roomy:
+            # Outward first, then the other side of the part: a leg against the card edge still gets its length.
+            lanes = ([(+1, step * (k + 1)) for k in range(start_lane, start_lane + 6)] + [(-1, step * (k + 1)) for k in range(6)] if not inside
+                     else [(-1, step), (-1, step * 2), (+1, 0.0), (-1, step * 3), (+1, step), (+1, step * 2)])
+        else:
+            # on the part: into it first (n points away from the drawing's centre), on its edge, a little out at most
+            lanes = [(-1, 6.0), (-1, 12.0), (+1, 0.0), (-1, 18.0), (+1, 6.0), (-1, 24.0), (-1, 34.0), (-1, 46.0), (-1, 60.0), (-1, 78.0)] if inside else [(+1, FIRST_LANE + LANE * k) for k in range(start_lane, start_lane + 9)]
         for side, off in lanes:
             nn = (n[0] * side, n[1] * side)
             pa = (a[0] + nn[0] * off, a[1] + nn[1] * off)
@@ -283,7 +290,12 @@ class DimLayout:
             # neighbouring size; elsewhere it runs on past the arrow.
             beside = [(mid[0] + nn[0] * (th / 2 + 8), mid[1] + nn[1] * (th / 2 + 8)), (mid[0] - nn[0] * (th / 2 + 8), mid[1] - nn[1] * (th / 2 + 8))]
             past = [(pb[0] + u[0] * (tw / 2 + ARROW + 3), pb[1] + u[1] * (tw / 2 + ARROW + 3)), (pa[0] - u[0] * (tw / 2 + ARROW + 3), pa[1] - u[1] * (tw / 2 + ARROW + 3))]
-            centres = [mid] if not short else (beside + past if self.roomy else past + [(mid[0] + nn[0] * (th / 2 + 1.5), mid[1] + nn[1] * (th / 2 + 1.5))])
+            # A long edge can be clear at one end (the rest runs behind the assembly ghost). Slide the label there.
+            along = [] if not self.roomy else [
+                (pa[0] * 0.72 + pb[0] * 0.28, pa[1] * 0.72 + pb[1] * 0.28),
+                (pa[0] * 0.28 + pb[0] * 0.72, pa[1] * 0.28 + pb[1] * 0.72),
+            ]
+            centres = ([mid, *along] if not short else beside + past + along) if self.roomy else ([mid] if not short else past + [(mid[0] + nn[0] * (th / 2 + 1.5), mid[1] + nn[1] * (th / 2 + 1.5))])
             for c in centres:
                 label = label_poly(c[0], c[1], tw, th, angle)
                 tail = ARROW + 3 if short else 0
@@ -336,10 +348,11 @@ def dim_text(d: dict[str, Any], T: dict[str, str]) -> str:
     label = d.get("label")
     if d.get("id", "").startswith("overall"):
         return f"{T[{'width': 'w', 'height': 'h', 'depth': 'd'}[label]]} {value}"
-    prefix = {"seat_height": T["seat"], "thickness": T["thk"], "compartment_width": T["clear"], "compartment_height": T["clear"]}.get(label or "")
+    prefix = {"seat_height": T["seat"], "thickness": T["thk"], "length": T["L"], "cross": T["cross"], "compartment_width": T["clear"], "compartment_height": T["clear"]}.get(label or "")
     if d.get("id", "").endswith(":rod"):
         prefix = T["rod"]
-    return f"{prefix} {value}" if prefix else value
+    text = f"{prefix} {value}" if prefix else value
+    return f"{text} ({T['envelope']})" if d.get("approximate") else text
 
 
 def dim_key(d: dict[str, Any]) -> str:
@@ -347,7 +360,7 @@ def dim_key(d: dict[str, Any]) -> str:
 
 
 def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, float], image_box: tuple[float, float, float, float], px: tuple[int, int],
-                image: bytes | None, T: dict[str, str], blocks: list[Polygon] | None = None, shown: set[str] | None = None, text_pt: float = DIM_PT, roomy: bool = False) -> DimLayout:
+                image: bytes | None, T: dict[str, str], blocks: list[Polygon] | None = None, shown: set[str] | None = None, text_pt: float = DIM_PT, roomy: bool = False, summarise: bool = False) -> DimLayout:
     """Every dimension of one view placed (or a callout), in order: priority, then lane rank, then the longest."""
     ix, iy, iw, ih = image_box
     s = iw / px[0]
@@ -372,7 +385,9 @@ def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, fl
         named = f"{d['ref']} {T.get(LABEL_WORD.get(d.get('label') or '', ''), '')} {text}".replace("  ", " ") if d.get("ref") else text
         drawn_elsewhere = shown is not None and dim_key(d) in shown
         if not d.get("visible", True):
-            if not drawn_elsewhere:  # hidden here, drawn on another view: nothing to add
+            if summarise:
+                lay.unplaced.append(d)
+            elif not drawn_elsewhere:  # hidden here, drawn on another view: nothing to add
                 lay.callout(d, named)
             continue
         placed, lane = lay.place(d, text, size, start, chain_lines.get(chain, []))
@@ -380,7 +395,9 @@ def layout_view(dims: list[dict[str, Any]], panel: tuple[float, float, float, fl
             placed, lane = lay.place({**d, "placement": "outside"}, text, size, 0, chain_lines.get(chain, []))
             lane = -1
         if placed is None:
-            if not drawn_elsewhere:
+            if summarise:
+                lay.unplaced.append(d)
+            elif not drawn_elsewhere:
                 lay.callout(d, named)
             continue
         if shown is not None:
@@ -496,12 +513,44 @@ def _grid(n: int) -> tuple[int, int]:
 
 
 def _context_grid(n: int) -> tuple[int, int]:
-    """About four contextual drawings on a landscape page. Fewer on a short page, so each one stays large."""
+    """Four drawings only when each one still has room. Two side by side, or one, when a piece needs it."""
     if n <= 1:
         return 1, 1
     if n == 2:
         return 2, 1
     return 2, 2
+
+
+def component_pages(shots: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Pages of component drawings. A `room` of quarter fits four; half fits two; full is one large drawing.
+    A drawing that needs more room starts its own page rather than being squeezed in."""
+    rank = {"full": 1, "half": 2, "quarter": 4}
+    pages: list[list[dict[str, Any]]] = []
+    i, n = 0, len(shots)
+    while i < n:
+        take = rank.get(shots[i].get("room") or "quarter", 4)
+        chunk = [shots[i]]
+        i += 1
+        while i < n and len(chunk) < take:
+            if rank.get(shots[i].get("room") or "quarter", 4) < take:
+                break
+            chunk.append(shots[i])
+            i += 1
+        pages.append(chunk)
+    return pages
+
+
+def _measure_line(items: list[dict[str, Any]], T: dict[str, str]) -> str:
+    """Sizes that could not be drawn as a line, one compact labelled list."""
+    parts = []
+    for d in items:
+        label = {"length": T["L"], "cross": T["cross"], "thickness": T["thk"], "width": T["w"], "height": T["h"], "depth": T["d"]}.get(d.get("label") or "", "")
+        unit = T["mm"] if d.get("unit") == "mm" else T["cm"]
+        bit = f"{label} {num(float(d.get('value') or 0))} {unit}".strip()
+        if d.get("approximate"):
+            bit += f" ({T['envelope']})"
+        parts.append(bit)
+    return " · ".join(parts)
 
 
 def _dim_h(c: Canvas, sh: Sheet, x0: float, x1: float, y: float, text: str, lo: float, hi: float) -> None:
@@ -811,14 +860,12 @@ def _place_panel(area: tuple[float, float, float, float], ib: tuple[float, float
 
 def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool,
                        textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None) -> None:
-    """Each piece in its real place on the model, its materials beside it. Four to a landscape page."""
+    """Each piece framed on itself, its materials beside it. Four a page only when they stay readable."""
     by_ref = {r.get("ref"): r for r in schedule}
     estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
     cards = report.setdefault("cards", []) if report is not None else []
-    per = 4
-    pages = math.ceil(len(shots) / per)
-    for i in range(pages):
-        chunk = shots[i * per:(i + 1) * per]
+    pages = component_pages(shots)
+    for i, chunk in enumerate(pages):
         page_no = i + 2
         hy = PH - MARGIN - 22
         c.setFillColor(AMBER)
@@ -853,7 +900,9 @@ def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images
                 continue
             x, y, w, h = box
             px = (int(shot.get("width") or 1), int(shot.get("height") or 1))
-            area = (x + 2, y + 2, w - 4, line_y - y - 2)
+            pending = list(shot.get("summary") or [])
+            reserve = 15 if pending else 0
+            area = (x + 2, y + 2 + reserve, w - 4, line_y - y - 2 - reserve)
             ib = _image_box(area, px, 0)
             blocks, used, hidden = _panel_blocks(here, row, T, area[3] - 2 * PANEL_PAD)
             panel, region, ib, inside = _place_panel(area, ib, px, img, used, rtl) if blocks else (None, area, ib, False)
@@ -864,8 +913,12 @@ def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images
             c.drawImage(ImageReader(io.BytesIO(img)), ib[0], ib[1], ib[2], ib[3], mask="auto")
             c.restoreState()
             keep_out = [rect(panel[0], panel[1], panel[0] + panel[2], panel[1] + panel[3]).buffer(3)] if panel and inside else None
-            lay = layout_view(dims, (region[0] - 1, region[1] - 1, region[2] + 2, region[3] + 1), ib, px, img, T, keep_out, text_pt=13, roomy=True)
+            lay = layout_view(dims, (region[0] - 1, region[1] - 1, region[2] + 2, region[3] + 1), ib, px, img, T, keep_out, text_pt=12, roomy=True, summarise=True)
             draw_dims(c, lay, rtl)
+            extra = [d for d in lay.unplaced if not any(s.get("label") == d.get("label") and s.get("value") == d.get("value") for s in pending)]
+            measure = _measure_line(pending + extra, T)
+            if measure:
+                sh.text((x, y, w, 14), 4, y + 4, measure, 7.2, color=MUTED, width=w - 8)
             if panel:
                 draw_material_panel(c, sh, panel, blocks, hidden, textures or {}, T)
             cards.append({"ref": row.get("ref"), "box": box, "image": ib, "panel": panel, "materials": [b["g"]["ref"] for b in blocks], "hidden": hidden,
@@ -1437,14 +1490,16 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     contextual = bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION)
     shots: list[dict[str, Any]] = []
     if contextual:
-        by_ref = {c.get("ref"): c for c in wo.get("components") or []}
-        missing = [r.get("ref") for r in cut if not images.get((by_ref.get(r.get("ref")) or {}).get("url") or "")]
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for comp in wo.get("components") or []:
+            grouped.setdefault(comp.get("ref"), []).append(comp)
+        missing = [r.get("ref") for r in cut if not images.get((grouped.get(r.get("ref")) or [{}])[0].get("url") or "")]
         if missing:
             raise MissingDrawings(missing)
-        shots = [by_ref[r.get("ref")] for r in cut]
+        shots = [comp for r in cut for comp in grouped.get(r.get("ref")) or []]
     draw_pieces = not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
     page_pieces = cut if draw_pieces else []
-    total_pages = 1 + (math.ceil(len(shots) / 4) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
+    total_pages = 1 + (len(component_pages(shots)) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
     made_refs = {r.get("ref") for r in (page_pieces or cut)}
 
     # No component table. The drawings take that space; the sidebar holds the appearance, materials,
@@ -1518,7 +1573,8 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         sh.text(panel, 8, y_dim, f"{T[key]}: {num(sizes[key])} {T['cm']}", 8, bold=True, color=NAVY, width=dim_w - 14)
         y_dim -= 11
     if requested and measured and any(abs(requested[k] - float(measured.get(k) or 0)) > 1 for k in requested):
-        sh.text(panel, 8, panel[1] + 4, f"{T['model_size']}: " + " · ".join(f"{num(float(measured[k]))}" for k in ("width", "height", "depth") if measured.get(k)), 6.2, color=MUTED, width=dim_w - 14)
+        note = T["sized_apart"] if design.get("resize_mode") == "independent" else T["model_size"]
+        sh.text(panel, 8, panel[1] + 4, f"{note}: " + " · ".join(f"{num(float(measured[k]))}" for k in ("width", "height", "depth") if measured.get(k)), 6.2, color=MUTED, width=dim_w - 14)
     text_box = (panel[0] + dim_w + 8, hy, stack_w, hh) if rtl else (hx, hy, stack_w, hh)
     report["header"] = {"stack": text_box, "panel": panel, "badge": (qx, hy + 22, qw, 14)}
 

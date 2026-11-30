@@ -441,6 +441,16 @@ def test_centimetres_stored_as_metres_are_converted_once():
     assert wo.centimetres({"width": 190, "height": 0.7, "depth": 0.6}) == {"width": 190, "height": 70, "depth": 60}
 
 
+def test_component_pages_stay_large_enough_to_read():
+    quarter = {"room": "quarter"}
+    half = {"room": "half"}
+    full = {"room": "full"}
+    assert [len(p) for p in wo.component_pages([quarter] * 5)] == [4, 1]
+    assert [len(p) for p in wo.component_pages([half, half, quarter, full])] == [2, 1, 1]
+    text = wo.dim_text({"label": "length", "value": 72, "unit": "cm", "approximate": True}, wo.L["ar"])
+    assert "طول" in text and "مقاس كلي" in text and "72" in text
+
+
 def test_an_assembly_is_a_reportable_component():
     row = {"ref": "P1", "kind": "assembly", "envelope": True, "group": "structure", "dims": {"width": 190, "height": 4, "depth": 70}}
     assert wo.manufacturing_rows([row, {"ref": "P2", "kind": "hardware", "group": "fittings"}]) == [row]
