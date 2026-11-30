@@ -20,9 +20,9 @@ logger = logging.getLogger(__name__)
 
 PIECE = (
     "Image 1 is a plain 3D render of a piece of furniture. Turn it into a real, high-end photograph of exactly this piece: "
-    "the same silhouette, proportions, parts, colours and camera angle, with real materials, wood grain, fabric texture, "
-    "physically correct light, reflections and soft shadows, on a clean light studio background. Do not redesign it, add or "
-    "remove parts. No people, logos or watermarks; a single photo, not a collage."
+    "the same silhouette, proportions, parts, colours, surface patterns and any picture already printed on a surface, and the same camera angle, "
+    "with real materials, physically correct light, reflections and soft shadows, on a clean light studio background. Do not redesign it, add or "
+    "remove parts, or replace a pattern or picture that is already on a surface. No people or watermarks; a single photo, not a collage."
 )
 def _size(width: int, height: int) -> str:
     ratio = width / max(height, 1)

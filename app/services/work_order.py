@@ -1014,13 +1014,17 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
         cls = rec.get("class") if rec.get("class") in CLASS else None
         finish = rec.get("finish") if rec.get("finish") in FINISH else anchor.get("finish") if anchor.get("finish") in FINISH else None
         color = _hex(anchor.get("color")) or _hex(rec.get("color")) or _hex(parts_color.get(pid))
+        # A picture pasted on the part, with no wood or fabric chosen: that picture is the finish.
+        picture = edit.get("mapUrl") if isinstance(edit.get("mapUrl"), str) and edit.get("mapUrl") else None
         for g in groups:  # linked to any member of a group of the same kind and finish: one material
+            if g.get("texture") != picture:
+                continue
             if g["source"] in ("model", "unknown") and g.get("cls") == cls and g.get("finish") == finish and (
                     (color and any(math.dist(_lab(color), _lab(x)) <= SAME_COLOUR for x in g["colors"])) or (not color and not g["colors"])):
                 if color and color not in g["colors"]:
                     g["colors"].append(color)
                 return g
-        g = {"key": repr((cls, finish, color)), "source": "model" if cls else "unknown", "cls": cls, "finish": finish, "color": color, "colors": [color] if color else [], "texture": None, "refs": []}
+        g = {"key": repr((cls, finish, color, picture)), "source": "model" if cls else "unknown", "cls": cls, "finish": finish, "color": color, "colors": [color] if color else [], "texture": picture, "refs": []}
         groups.append(g)
         return g
 

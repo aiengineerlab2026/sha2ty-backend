@@ -399,6 +399,14 @@ def test_grouped_rows_are_named_for_their_parts_and_the_tables_balance(grey):
     assert report["schedule_total"] == 13, "every component stays in the linked specification"
 
 
+def test_a_picture_on_a_part_is_its_finish():
+    design = {"materials": [{"part_id": "a", "color": "#ffffff", "mapUrl": "https://files.example/crest.png"}]}
+    rows = [{"ref": "P1", "ids": ["a"], "kind": "board"}]
+    mats, _ = wo.materials_of(design, rows, {}, "en", {})
+    assert mats[0]["texture"] == "https://files.example/crest.png"
+    assert "#ffffff" not in (mats[0].get("detail") or "")
+
+
 def test_unknown_materials_are_said_to_be_unspecified():
     rows = [{"ref": "P1", "ids": ["a"], "kind": "board"}, {"ref": "P2", "ids": ["b"], "kind": "board"}]
     mats, of = wo.materials_of({}, rows, {"a": "#808080", "b": "#808080"}, "ar", {})

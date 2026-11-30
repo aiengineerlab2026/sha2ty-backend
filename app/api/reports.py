@@ -198,11 +198,20 @@ async def _model_materials(client: httpx.AsyncClient, model_id: str | None) -> d
     except HTTPException:
         return {}
     doc = (rows[0].get("components") if rows else None) or {}
-    reading = {c.get("id"): c for c in (doc.get("analysis") or {}).get("components") or []}
+    if not isinstance(doc, dict):
+        return {}
+    analysis = doc.get("analysis") if isinstance(doc.get("analysis"), dict) else {}
+    reading = {c.get("id"): c for c in analysis.get("components") or [] if isinstance(c, dict) and c.get("id")}
     out: dict[str, dict[str, Any]] = {}
     for comp in doc.get("components") or []:
-        mat = comp.get("material") or {}
+        if not isinstance(comp, dict) or not comp.get("id"):
+            continue
+        # A generated GLB stores `material` as the glTF material index, not a record.
+        raw = comp.get("material")
+        mat = raw if isinstance(raw, dict) else {}
         seen = reading.get(comp.get("analysisId") or comp.get("id")) or {}
+        if not isinstance(seen, dict):
+            seen = {}
         cls = mat.get("class") or seen.get("materialClass")
         if cls in (None, "other", "generated"):
             continue

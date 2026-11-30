@@ -36,10 +36,10 @@ class ViewPart(BaseModel):
     quantity: int = Field(default=1, ge=1, le=1000)
     material: str | None = Field(default=None, max_length=120)
     color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
-    width: float = Field(ge=0, le=10_000)
-    height: float = Field(ge=0, le=10_000)
-    depth: float = Field(ge=0, le=10_000)
-    thickness: float = Field(ge=0, le=10_000)
+    width: float = Field(ge=0)
+    height: float = Field(ge=0)
+    depth: float = Field(ge=0)
+    thickness: float = Field(ge=0)
     # Distances from the compartment's inside faces (added parts): top, bottom, left, right, front, back.
     offsets: dict[str, float] | None = None
     shown: bool = True  # labelled in the opened picture
@@ -227,7 +227,7 @@ def spec_from_version(design: dict[str, Any], version: dict[str, Any], part_ids:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Choose at least one part of this model." if not part_ids else f"Unknown parts: {', '.join(unknown[:5])}")
     wanted = set(part_ids) if part_ids is not None else set(names)
     materials = [
-        {"part": names.get(part, part), "part_id": part, **{k: v for k, v in edit.items() if k in ("color", "mapUrl", "tile", "mapping", "roughness", "metalness", "material")}}
+        {"part": names.get(part, part), "part_id": part, **{k: v for k, v in edit.items() if k in ("color", "mapUrl", "tile", "fit", "mapping", "roughness", "metalness", "material")}}
         for part, edit in (item.get("material_edits") or {}).items()
         if part not in removed
     ]
