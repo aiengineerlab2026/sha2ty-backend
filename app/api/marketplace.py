@@ -14,7 +14,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.api.designs import Designs, User
 from app.core.config import get_settings
@@ -91,6 +91,27 @@ class WorkDim(BaseModel):
     rank: int = Field(default=0, ge=0, le=20)
     placement: Literal["outside", "inside"] = "outside"
     visible: bool = True
+    approximate: bool = False
+
+
+class WorkMeasure(BaseModel):
+    """A size named beside the drawing when a line would not read (end-on, hidden, or an envelope)."""
+
+    label: Literal["width", "height", "depth", "length", "thickness", "diameter", "cross", "seat_height", "compartment_width", "compartment_height", "clear_depth"]
+    value: float = Field(ge=0, le=100_000)
+    unit: Literal["cm", "mm"] = "cm"
+    approximate: bool = False
+
+
+class WorkPicture(BaseModel):
+    """One picture on a component card: where it sits in the furniture, the piece alone, or a section of that piece."""
+
+    role: Literal["context", "isolated", "section"]
+    url: str = Field(max_length=1000)
+    width: int = Field(ge=16, le=8000)
+    height: int = Field(ge=16, le=8000)
+    dims: list[WorkDim] = Field(default_factory=list, max_length=20)
+    summary: list[WorkMeasure] = Field(default_factory=list, max_length=8)
 
 
 class WorkView(BaseModel):
@@ -143,15 +164,25 @@ class WorkDetail(BaseModel):
 
 
 class WorkComponent(BaseModel):
-    """One cut component drawn in place (frontend captureViews componentShots): the whole model, this piece highlighted,
-    and its own sizes as data on that picture."""
+    """One cut component. `views` holds where it sits, the piece alone, and a section when needed.
+    Older captures keep a single picture in `url`."""
 
     ref: str = Field(max_length=20)
-    url: str = Field(max_length=1000)
-    width: int = Field(ge=16, le=8000)
-    height: int = Field(ge=16, le=8000)
+    url: str | None = Field(default=None, max_length=1000)
+    width: int | None = Field(default=None, ge=16, le=8000)
+    height: int | None = Field(default=None, ge=16, le=8000)
     dims: list[WorkDim] = Field(default_factory=list, max_length=20)
     detail: WorkDetail | None = None
+    summary: list[WorkMeasure] = Field(default_factory=list, max_length=8)
+    room: Literal["quarter", "half", "full"] | None = None
+    extra: bool | None = None
+    views: list[WorkPicture] = Field(default_factory=list, max_length=4)
+
+    @model_validator(mode="after")
+    def has_a_picture(self) -> "WorkComponent":
+        if not self.url and not self.views:
+            raise ValueError("a component drawing needs its picture")
+        return self
 
 
 class WorkOrder(BaseModel):
@@ -362,7 +393,8 @@ async def request_implementation(design_id: UUID, body: RequestBody, request: Re
 
 def check_views(views: DesignViews) -> None:
     wo = views.work_order
-    work = [v.url for v in wo.views] + [c.url for c in wo.components] + ([wo.appearance_url] if wo.appearance_url else []) if wo else []
+    pictures = [c.url for c in wo.components if c.url] + [p.url for c in wo.components for p in c.views] if wo else []
+    work = [v.url for v in wo.views] + pictures + ([wo.appearance_url] if wo.appearance_url else []) if wo else []
     if not all(u.startswith(file_prefixes(get_settings())) and ".." not in u and len(u) <= 1000 for u in (views.closed_url, views.open_url, *views.detail_urls, *work, *([u for u in (views.pictures_url, views.ortho_url) if u]))):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The model views must be uploaded to Sha2ty first.")
 

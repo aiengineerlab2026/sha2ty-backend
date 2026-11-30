@@ -441,6 +441,54 @@ def test_centimetres_stored_as_metres_are_converted_once():
     assert wo.centimetres({"width": 190, "height": 0.7, "depth": 0.6}) == {"width": 190, "height": 70, "depth": 60}
 
 
+def test_where_it_sits_and_the_piece_share_one_card():
+    task, cap = load("chair")
+    task = copy.deepcopy(task)
+    png = base64.b64decode(cap["appearance"])
+    row = wo.manufacturing_rows(cap["schedule"])[0]
+    images, views = {}, []
+    for v in cap["views"]:
+        url = f"https://files/{v['key']}.png"
+        images[url] = base64.b64decode(v["image"])
+        views.append({**{k: v[k] for k in ("key", "width", "height", "camera", "title", "technical", "dims")}, "url": url})
+    comp = {"ref": row["ref"], "room": "half", "views": [
+        {"role": "context", "url": "https://files/ctx.png", "width": 80, "height": 60, "dims": [], "summary": []},
+        {"role": "isolated", "url": "https://files/iso.png", "width": 80, "height": 120, "dims": [
+            {"id": "a", "ref": row["ref"], "label": "length", "value": 70, "unit": "cm", "a": [20, 20], "b": [20, 100], "n": [1, 0], "priority": 1, "chain": "y:left", "rank": 0, "placement": "outside", "visible": True},
+        ], "summary": []},
+        {"role": "section", "url": "https://files/sec.png", "width": 80, "height": 80, "dims": [], "summary": [{"label": "cross", "value": 4, "unit": "cm", "approximate": True}]},
+    ]}
+    for v in comp["views"]:
+        images[v["url"]] = png
+    task["spec"]["design"]["views"] = {"version": 20, "overall": cap["overall"], "work_order": {
+        "complexity": "medium", "views": views, "schedule": [row], "components": [comp]}}
+    pdf, report = wo.build(task, "ar", views=views, images=images)
+    assert report["piece_count"] == 1 and len(report["cards"]) == 1
+    assert [v["role"] for v in report["cards"][0]["views"]] == ["context", "isolated", "section"]
+    assert report["cards"][0]["ref"] == row["ref"]
+    assert "مكانه" in " ".join(report["texts"]) and "القطعة" in " ".join(report["texts"])
+    assert len(pages(pdf)) == 2
+    # the context pane is about 30% of the drawing width, the piece the rest
+    ctx, iso = report["cards"][0]["views"][0]["region"], report["cards"][0]["views"][1]["region"]
+    assert ctx[3] < iso[3] * 0.55 and ctx[1] > iso[1]
+
+
+def test_a_paired_card_without_its_pictures_is_not_a_diagram():
+    task, cap = load("chair")
+    task = copy.deepcopy(task)
+    row = wo.manufacturing_rows(cap["schedule"])[0]
+    views = [{**{k: v[k] for k in ("key", "width", "height", "camera", "title", "dims")}, "url": "https://files/main.png", "technical": v.get("technical")} for v in cap["views"]]
+    images = {"https://files/main.png": base64.b64decode(cap["appearance"]), "https://files/ctx.png": base64.b64decode(cap["appearance"])}
+    comp = {"ref": row["ref"], "room": "full", "views": [
+        {"role": "context", "url": "https://files/ctx.png", "width": 40, "height": 40, "dims": []},
+        {"role": "isolated", "url": "https://files/missing.png", "width": 40, "height": 40, "dims": []},
+    ]}
+    task["spec"]["design"]["views"] = {"version": 20, "overall": cap["overall"], "work_order": {"complexity": "medium", "views": views, "schedule": [row], "components": [comp]}}
+    with pytest.raises(wo.MissingDrawings) as caught:
+        wo.build(task, "en", views=views, images=images)
+    assert caught.value.args[0] == [row["ref"]]
+
+
 def test_component_pages_stay_large_enough_to_read():
     quarter = {"room": "quarter"}
     half = {"room": "half"}

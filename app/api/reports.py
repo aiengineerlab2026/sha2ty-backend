@@ -153,8 +153,18 @@ async def _report(task_id: UUID, request: Request, lang: Literal["ar", "en"], au
     if work:
         # The work order's own drawings and each component drawn in place: every one must be read (a page never
         # goes out with a view missing, and never swaps a component's picture for a generic diagram).
-        for item in [*(work.get("views") or []), *(work.get("components") or [])]:
-            images[item["url"]] = await _drawing(client, item.get("url"))
+        wanted: list[str] = []
+        for item in work.get("views") or []:
+            if item.get("url"):
+                wanted.append(item["url"])
+        for comp in work.get("components") or []:
+            if comp.get("url"):
+                wanted.append(comp["url"])
+            for view in comp.get("views") or []:
+                if isinstance(view, dict) and view.get("url"):
+                    wanted.append(view["url"])
+        for url in wanted:
+            images[url] = await _drawing(client, url)
         views = work["views"]
         render = await _picture(client, work.get("appearance_url"))
     else:

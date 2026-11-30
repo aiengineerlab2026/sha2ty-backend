@@ -83,6 +83,7 @@ L: dict[str, dict[str, str]] = {
         "original": "As designed (model finish)", "callouts": "Not drawn for space:", "est": "estimated", "set": "set",
         "id_s": "#", "per_s": "Per", "total_s": "Total", "mat_s": "Mat.", "qty_col": "Qty",
         "width": "Width", "height": "Height", "depth": "Depth", "model_size": "Model as drawn", "sized_apart": "Each side set on its own", "cross": "Section", "measures": "Measurements",
+        "where": "Where it fits", "the_piece": "The piece", "section_view": "Section",
         "unknown_type": "Material type not specified", "surface": "Surface", "finish_colour": "Finish colour", "surface_pattern": "Surface pattern",
         "board_tbd": "board and thickness to specify", "chosen_mm": "chosen material: {mm} mm",
         "specs": "Construction details", "confirmed": "Customer's choice", "estimated_tag": "Estimated from the photo — confirm with the customer",
@@ -112,6 +113,7 @@ L: dict[str, dict[str, str]] = {
         "original": "كما في التصميم", "callouts": "غير مرسوم لضيق المساحة:", "est": "تقديري", "set": "طقم",
         "id_s": "#", "per_s": "لكل", "total_s": "الكل", "mat_s": "خامة", "qty_col": "العدد",
         "width": "العرض", "height": "الارتفاع", "depth": "العمق", "model_size": "مقاس النموذج", "sized_apart": "كل ضلع بمقاسه", "cross": "المقطع", "measures": "المقاسات",
+        "where": "مكانه", "the_piece": "القطعة", "section_view": "مقطع",
         "unknown_type": "نوع الخامة غير محدد", "surface": "التشطيب", "finish_colour": "لون التشطيب", "surface_pattern": "نقشة السطح",
         "board_tbd": "اللوح والسُمك يُحددان", "chosen_mm": "الخامة المختارة: {mm} مم",
         "specs": "مواصفات التنفيذ", "confirmed": "اختيار العميل", "estimated_tag": "تقديري من الصورة — يُؤكد مع العميل",
@@ -858,6 +860,105 @@ def _place_panel(area: tuple[float, float, float, float], ib: tuple[float, float
     return (start, py, PANEL_W, height), area, ib, True
 
 
+def _component_ready(comp: dict[str, Any], images: dict[str, bytes]) -> bool:
+    """A card is drawable when every picture it names is here. An older card names one picture on itself."""
+    views = [v for v in (comp.get("views") or []) if isinstance(v, dict) and v.get("url")]
+    if views:
+        return all(images.get(v["url"]) for v in views)
+    return bool(images.get(comp.get("url") or ""))
+
+
+def _image_top(region: tuple[float, float, float, float], px: tuple[int, int], top_room: float) -> tuple[float, float, float, float]:
+    """The picture under its caption, as large as the region allows, not floating in the middle of it."""
+    x, y, w, h = region
+    h -= top_room
+    s = min(w / px[0], h / px[1])
+    iw, ih = px[0] * s, px[1] * s
+    return x + (w - iw) / 2, y + (h - ih), iw, ih
+
+
+def _paint_fitted(c: Canvas, sh: Sheet, region: tuple[float, float, float, float], image_box: tuple[float, float, float, float], image: bytes, caption: str) -> None:
+    c.saveState()
+    clip = c.beginPath()
+    clip.rect(*region)
+    c.clipPath(clip, stroke=0, fill=0)
+    c.drawImage(ImageReader(io.BytesIO(image)), image_box[0], image_box[1], image_box[2], image_box[3], mask="auto")
+    c.restoreState()
+    sh.text(region, 2, region[1] + region[3] - 11, caption, 7.5, bold=True, color=MUTED, width=max(8, region[2] - 4))
+
+
+def _draw_paired_card(c: Canvas, sh: Sheet, box: tuple[float, float, float, float], shot: dict[str, Any], images: dict[str, bytes], row: dict[str, Any], here: list[dict[str, Any]], estimated: bool, T: dict[str, str], rtl: bool, textures: dict[str, bytes], cards: list[dict[str, Any]]) -> None:
+    """Where the piece sits, across the top 30%, and the piece itself in the 70% below. A section sits beside the piece."""
+    line_y = _card_head(c, sh, box, row, "ar" if rtl else "en", T, "", estimated)
+    if not estimated:
+        line_y -= 14
+    views = [v for v in (shot.get("views") or []) if isinstance(v, dict)]
+    context = next((v for v in views if v.get("role") == "context" and images.get(v.get("url") or "")), None)
+    made = sorted((v for v in views if v.get("role") != "context" and images.get(v.get("url") or "")), key=lambda v: 0 if v.get("role") == "isolated" else 1)
+    x, y, w, _h = box
+    pending = [d for v in made for d in (v.get("summary") or [])]
+    reserve = 15 if pending else 0
+    area = (x + 2, y + 2 + reserve, w - 4, line_y - y - 2 - reserve)
+    gap = 6.0 if context else 0.0
+    share = area[3] * 0.30 if context else 0.0
+    make_h = area[3] - share - gap
+    context_box = (area[0], area[1] + make_h + gap, area[2], share)
+    make = (area[0], area[1], area[2], make_h)
+    drawn: list[dict[str, Any]] = []
+    if context:
+        px = (int(context.get("width") or 1), int(context.get("height") or 1))
+        ib = _image_top(context_box, px, 12)
+        _paint_fitted(c, sh, context_box, ib, images[context["url"]], T["where"])
+        drawn.append({"role": "context", "image": ib, "region": context_box})
+    if not made:
+        cards.append({"ref": row.get("ref"), "box": box, "image": drawn[0]["image"] if drawn else (0, 0, 0, 0), "panel": None, "materials": [], "hidden": 0, "placed": [], "callouts": [], "views": drawn})
+        return
+    if len(made) == 1:
+        slots = [(made[0], make, T["the_piece"])]
+    else:
+        split = 6.0
+        iso_w = (make[2] - split) * 0.62
+        sec_w = make[2] - split - iso_w
+        slots = [
+            (made[0], (sh.xbox(make, 0, iso_w), make[1], iso_w, make[3]), T["the_piece"]),
+            (made[1], (sh.xbox(make, iso_w + split, sec_w), make[1], sec_w, make[3]), T["section_view"]),
+        ]
+    iso, iso_region, iso_caption = slots[0]
+    iso_img = images[iso["url"]]
+    px = (int(iso.get("width") or 1), int(iso.get("height") or 1))
+    ib0 = _image_top(iso_region, px, 12)
+    blocks, used, hidden = _panel_blocks(here, row, T, iso_region[3] - 2 * PANEL_PAD)
+    panel, region, ib, inside = _place_panel(iso_region, ib0, px, iso_img, used, rtl) if blocks else (None, iso_region, ib0, False)
+    _paint_fitted(c, sh, iso_region, ib, iso_img, iso_caption)
+    keep = [rect(panel[0], panel[1], panel[0] + panel[2], panel[1] + panel[3]).buffer(3)] if panel and inside else []
+    if context:
+        keep.append(rect(context_box[0], context_box[1], context_box[0] + context_box[2], context_box[1] + context_box[3]))
+    lay = layout_view([dict(d) for d in iso.get("dims") or []], (region[0] - 1, region[1] - 1, region[2] + 2, region[3] + 1), ib, px, iso_img, T, keep or None, text_pt=12, roomy=True, summarise=True)
+    draw_dims(c, lay, rtl)
+    placed, callouts, unplaced = list(lay.placed), list(lay.callouts), list(lay.unplaced)
+    drawn.append({"role": iso.get("role") or "isolated", "image": ib, "region": iso_region})
+    for view, region2, caption in slots[1:]:
+        img = images.get(view.get("url") or "")
+        if not img:
+            continue
+        px2 = (int(view.get("width") or 1), int(view.get("height") or 1))
+        ib2 = _image_top(region2, px2, 12)
+        _paint_fitted(c, sh, region2, ib2, img, caption)
+        lay2 = layout_view([dict(d) for d in view.get("dims") or []], (region2[0] - 1, region2[1] - 1, region2[2] + 2, region2[3] + 1), ib2, px2, img, T, keep or None, text_pt=11, roomy=True, summarise=True)
+        draw_dims(c, lay2, rtl)
+        placed.extend(lay2.placed)
+        callouts.extend(lay2.callouts)
+        unplaced.extend(lay2.unplaced)
+        drawn.append({"role": view.get("role") or "section", "image": ib2, "region": region2})
+    extra = [d for d in unplaced if not any(s.get("label") == d.get("label") and s.get("value") == d.get("value") for s in pending)]
+    measure = _measure_line(pending + extra, T)
+    if measure:
+        sh.text((x, y, w, 14), 4, y + 4, measure, 7.2, color=MUTED, width=w - 8)
+    if panel:
+        draw_material_panel(c, sh, panel, blocks, hidden, textures, T)
+    cards.append({"ref": row.get("ref"), "box": box, "image": ib, "panel": panel, "materials": [b["g"]["ref"] for b in blocks], "hidden": hidden, "placed": placed, "callouts": callouts, "views": drawn})
+
+
 def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool,
                        textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None) -> None:
     """Each piece framed on itself, its materials beside it. Four a page only when they stay readable."""
@@ -892,6 +993,9 @@ def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images
             dims = [dict(d) for d in shot.get("dims") or []]
             estimated = bool(row.get("verify")) or any(m["ref"] in estimated_mats for m in here)
             # the materials are in the panel: the name line keeps its place (the drawing its size)
+            if shot.get("views"):
+                _draw_paired_card(c, sh, box, shot, images, row, here, estimated, T, rtl, textures or {}, cards)
+                continue
             line_y = _card_head(c, sh, box, row, lang, T, "", estimated)
             if not estimated:
                 line_y -= 14
@@ -1493,7 +1597,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         grouped: dict[str, list[dict[str, Any]]] = {}
         for comp in wo.get("components") or []:
             grouped.setdefault(comp.get("ref"), []).append(comp)
-        missing = [r.get("ref") for r in cut if not images.get((grouped.get(r.get("ref")) or [{}])[0].get("url") or "")]
+        missing = [r.get("ref") for r in cut if not any(_component_ready(comp, images) for comp in grouped.get(r.get("ref")) or [])]
         if missing:
             raise MissingDrawings(missing)
         shots = [comp for r in cut for comp in grouped.get(r.get("ref")) or []]
