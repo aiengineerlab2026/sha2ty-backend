@@ -106,12 +106,14 @@ class WorkMeasure(BaseModel):
 class WorkPicture(BaseModel):
     """One picture on a component card: where it sits in the furniture, the piece alone, or a section of that piece."""
 
-    role: Literal["context", "isolated", "section"]
+    role: Literal["context", "detail", "isolated", "section"]
     url: str = Field(max_length=1000)
     width: int = Field(ge=16, le=8000)
     height: int = Field(ge=16, le=8000)
     dims: list[WorkDim] = Field(default_factory=list, max_length=20)
     summary: list[WorkMeasure] = Field(default_factory=list, max_length=8)
+    # Where the highlighted component's centre falls on this picture (px), for the ID marker.
+    mark: tuple[float, float] | None = None
 
 
 class WorkView(BaseModel):

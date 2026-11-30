@@ -55,6 +55,7 @@ DIM = HexColor("#0F2A4A")
 EXT = HexColor("#7C8DA4")
 TEAL = HexColor("#0E7C66")
 GOLD_REF = HexColor("#9A5B00")
+ORANGE = HexColor("#E36A12")
 
 DIM_PT = 11.0  # dimension text, large enough to read on a printed A4
 DIM_MIN_PT = 9.5  # the smallest it is ever drawn (a repeated detail)
@@ -83,7 +84,7 @@ L: dict[str, dict[str, str]] = {
         "original": "As designed (model finish)", "callouts": "Not drawn for space:", "est": "estimated", "set": "set",
         "id_s": "#", "per_s": "Per", "total_s": "Total", "mat_s": "Mat.", "qty_col": "Qty",
         "width": "Width", "height": "Height", "depth": "Depth", "model_size": "Model as drawn", "sized_apart": "Each side set on its own", "cross": "Section", "measures": "Measurements",
-        "where": "Where it fits", "the_piece": "The piece", "section_view": "Section",
+        "where": "Where it fits", "the_piece": "The piece", "section_view": "Section", "detail_view": "Closer",
         "unknown_type": "Material type not specified", "surface": "Surface", "finish_colour": "Finish colour", "surface_pattern": "Surface pattern",
         "board_tbd": "board and thickness to specify", "chosen_mm": "chosen material: {mm} mm",
         "specs": "Construction details", "confirmed": "Customer's choice", "estimated_tag": "Estimated from the photo — confirm with the customer",
@@ -113,7 +114,7 @@ L: dict[str, dict[str, str]] = {
         "original": "كما في التصميم", "callouts": "غير مرسوم لضيق المساحة:", "est": "تقديري", "set": "طقم",
         "id_s": "#", "per_s": "لكل", "total_s": "الكل", "mat_s": "خامة", "qty_col": "العدد",
         "width": "العرض", "height": "الارتفاع", "depth": "العمق", "model_size": "مقاس النموذج", "sized_apart": "كل ضلع بمقاسه", "cross": "المقطع", "measures": "المقاسات",
-        "where": "مكانه", "the_piece": "القطعة", "section_view": "مقطع",
+        "where": "مكانه", "the_piece": "القطعة", "section_view": "مقطع", "detail_view": "عن قرب",
         "unknown_type": "نوع الخامة غير محدد", "surface": "التشطيب", "finish_colour": "لون التشطيب", "surface_pattern": "نقشة السطح",
         "board_tbd": "اللوح والسُمك يُحددان", "chosen_mm": "الخامة المختارة: {mm} مم",
         "specs": "مواصفات التنفيذ", "confirmed": "اختيار العميل", "estimated_tag": "تقديري من الصورة — يُؤكد مع العميل",
@@ -868,6 +869,46 @@ def _component_ready(comp: dict[str, Any], images: dict[str, bytes]) -> bool:
     return bool(images.get(comp.get("url") or ""))
 
 
+def _fit_ink(region: tuple[float, float, float, float], px: tuple[int, int], image: bytes, top_room: float) -> tuple[float, float, float, float]:
+    """Scale a context picture so the furniture, not the blank margin, fills the pane."""
+    x, y, w, h = region
+    h -= top_room
+    bb = _ink(image) or (0, 0, px[0], px[1])
+    bw, bh = max(bb[2] - bb[0], 1), max(bb[3] - bb[1], 1)
+    s = min(w / bw, h / bh) * 0.96
+    ink_w, ink_h = bw * s, bh * s
+    ink_x, ink_y = x + (w - ink_w) / 2, y + (h - ink_h) / 2
+    return ink_x - bb[0] * s, ink_y - (px[1] - bb[3]) * s, px[0] * s, px[1] * s
+
+
+def _id_marker(c: Canvas, region: tuple[float, float, float, float], image_box: tuple[float, float, float, float], px: tuple[int, int], mark: Any, ref: str) -> None:
+    """A short leader from the component's ID to the orange piece."""
+    if not isinstance(mark, (list, tuple)) or len(mark) != 2:
+        return
+    s = image_box[2] / px[0]
+    mx = image_box[0] + float(mark[0]) * s
+    my = image_box[1] + image_box[3] - float(mark[1]) * s
+    rx, ry, rw, rh = region
+    if mx < rx - 2 or mx > rx + rw + 2 or my < ry - 2 or my > ry + rh + 2:
+        return
+    left = mx - rx < rw / 2
+    bx = min(max(mx + (18 if left else -18), rx + 14), rx + rw - 14)
+    by = min(max(my + 14, ry + 12), ry + rh - 12)
+    c.setStrokeColor(ORANGE)
+    c.setFillColor(ORANGE)
+    c.setLineWidth(1.15)
+    c.line(bx, by, mx, my)
+    c.circle(mx, my, 2.5, stroke=0, fill=1)
+    label = str(ref)
+    tw = pdfmetrics.stringWidth(label, "Sans-Bold", 7)
+    bw, bh = tw + 8, 11
+    c.setFillColor(NAVY)
+    c.roundRect(bx - bw / 2, by - 3, bw, bh, 2, stroke=0, fill=1)
+    c.setFillColor(WHITE)
+    c.setFont("Sans-Bold", 7)
+    c.drawCentredString(bx, by, label)
+
+
 def _image_top(region: tuple[float, float, float, float], px: tuple[int, int], top_room: float) -> tuple[float, float, float, float]:
     """The picture under its caption, as large as the region allows, not floating in the middle of it."""
     x, y, w, h = region
@@ -884,44 +925,61 @@ def _paint_fitted(c: Canvas, sh: Sheet, region: tuple[float, float, float, float
     c.clipPath(clip, stroke=0, fill=0)
     c.drawImage(ImageReader(io.BytesIO(image)), image_box[0], image_box[1], image_box[2], image_box[3], mask="auto")
     c.restoreState()
-    sh.text(region, 2, region[1] + region[3] - 11, caption, 7.5, bold=True, color=MUTED, width=max(8, region[2] - 4))
+    sh.log.append(caption)
+    c.setFillColor(MUTED)
+    c.setFont("Sans-Bold", 7.5)
+    c.drawCentredString(region[0] + region[2] / 2, region[1] + region[3] - 10, shaped(caption))
 
 
 def _draw_paired_card(c: Canvas, sh: Sheet, box: tuple[float, float, float, float], shot: dict[str, Any], images: dict[str, bytes], row: dict[str, Any], here: list[dict[str, Any]], estimated: bool, T: dict[str, str], rtl: bool, textures: dict[str, bytes], cards: list[dict[str, Any]]) -> None:
-    """Where the piece sits, across the top 30%, and the piece itself in the 70% below. A section sits beside the piece."""
+    """Where the piece sits, beside the piece itself (about 45% / 55%). A closer view stacks under the whole
+    piece of furniture. A section stacks under the isolated drawing so that drawing stays wide."""
     line_y = _card_head(c, sh, box, row, "ar" if rtl else "en", T, "", estimated)
     if not estimated:
         line_y -= 14
     views = [v for v in (shot.get("views") or []) if isinstance(v, dict)]
     context = next((v for v in views if v.get("role") == "context" and images.get(v.get("url") or "")), None)
-    made = sorted((v for v in views if v.get("role") != "context" and images.get(v.get("url") or "")), key=lambda v: 0 if v.get("role") == "isolated" else 1)
+    made = sorted((v for v in views if v.get("role") in ("isolated", "section") and images.get(v.get("url") or "")), key=lambda v: 0 if v.get("role") == "isolated" else 1)
     x, y, w, _h = box
     pending = [d for v in made for d in (v.get("summary") or [])]
     reserve = 15 if pending else 0
     area = (x + 2, y + 2 + reserve, w - 4, line_y - y - 2 - reserve)
     gap = 6.0 if context else 0.0
-    share = area[3] * 0.30 if context else 0.0
-    make_h = area[3] - share - gap
-    context_box = (area[0], area[1] + make_h + gap, area[2], share)
-    make = (area[0], area[1], area[2], make_h)
+    share = area[2] * 0.45 if context else 0.0
+    make_w = area[2] - share - gap
+    context_box = (sh.xbox(area, 0, share), area[1], share, area[3])
+    make = (sh.xbox(area, share + gap, make_w), area[1], make_w, area[3])
+    closer = next((v for v in views if v.get("role") == "detail" and images.get(v.get("url") or "")), None)
     drawn: list[dict[str, Any]] = []
-    if context:
-        px = (int(context.get("width") or 1), int(context.get("height") or 1))
-        ib = _image_top(context_box, px, 12)
-        _paint_fitted(c, sh, context_box, ib, images[context["url"]], T["where"])
-        drawn.append({"role": "context", "image": ib, "region": context_box})
+
+    def paint_where(view: dict[str, Any], region: tuple[float, float, float, float], caption: str) -> None:
+        img = images[view["url"]]
+        px = (int(view.get("width") or 1), int(view.get("height") or 1))
+        ib = _fit_ink(region, px, img, 12)
+        _paint_fitted(c, sh, region, ib, img, caption)
+        _id_marker(c, region, ib, px, view.get("mark"), str(row.get("ref") or ""))
+        drawn.append({"role": view.get("role"), "image": ib, "region": region})
+
+    if context and closer:
+        split = 4.0
+        top_h = (context_box[3] - split) * 0.58
+        low_h = context_box[3] - split - top_h
+        paint_where(context, (context_box[0], context_box[1] + low_h + split, context_box[2], top_h), T["where"])
+        paint_where(closer, (context_box[0], context_box[1], context_box[2], low_h), T["detail_view"])
+    elif context:
+        paint_where(context, context_box, T["where"])
     if not made:
         cards.append({"ref": row.get("ref"), "box": box, "image": drawn[0]["image"] if drawn else (0, 0, 0, 0), "panel": None, "materials": [], "hidden": 0, "placed": [], "callouts": [], "views": drawn})
         return
     if len(made) == 1:
         slots = [(made[0], make, T["the_piece"])]
     else:
-        split = 6.0
-        iso_w = (make[2] - split) * 0.62
-        sec_w = make[2] - split - iso_w
+        split = 4.0
+        main_h = (make[3] - split) * 0.64
+        sec_h = make[3] - split - main_h
         slots = [
-            (made[0], (sh.xbox(make, 0, iso_w), make[1], iso_w, make[3]), T["the_piece"]),
-            (made[1], (sh.xbox(make, iso_w + split, sec_w), make[1], sec_w, make[3]), T["section_view"]),
+            (made[0], (make[0], make[1] + sec_h + split, make[2], main_h), T["the_piece"]),
+            (made[1], (make[0], make[1], make[2], sec_h), T["section_view"]),
         ]
     iso, iso_region, iso_caption = slots[0]
     iso_img = images[iso["url"]]

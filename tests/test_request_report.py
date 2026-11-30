@@ -468,9 +468,9 @@ def test_where_it_sits_and_the_piece_share_one_card():
     assert report["cards"][0]["ref"] == row["ref"]
     assert "مكانه" in " ".join(report["texts"]) and "القطعة" in " ".join(report["texts"])
     assert len(pages(pdf)) == 2
-    # the context pane is about 30% of the drawing width, the piece the rest
     ctx, iso = report["cards"][0]["views"][0]["region"], report["cards"][0]["views"][1]["region"]
-    assert ctx[3] < iso[3] * 0.55 and ctx[1] > iso[1]
+    assert ctx[0] > iso[0], "Arabic reads the location first, on the right"
+    assert 0.7 < ctx[2] / iso[2] < 0.95, "about 45% for where it sits and 55% for the piece"
 
 
 def test_a_paired_card_without_its_pictures_is_not_a_diagram():
