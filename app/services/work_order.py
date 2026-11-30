@@ -84,6 +84,7 @@ L: dict[str, dict[str, str]] = {
         "original": "As designed (model finish)", "callouts": "Not drawn for space:", "est": "estimated", "set": "set",
         "id_s": "#", "per_s": "Per", "total_s": "Total", "mat_s": "Mat.", "qty_col": "Qty",
         "width": "Width", "height": "Height", "depth": "Depth", "model_size": "Model as drawn", "sized_apart": "Each side set on its own", "cross": "Section", "measures": "Measurements",
+        "dia_upper": "Ø upper", "dia_lower": "Ø lower", "uph": "Upholstery",
         "where": "Where it fits", "the_piece": "The piece", "section_view": "Section", "detail_view": "Closer",
         "unknown_type": "Material type not specified", "surface": "Surface", "finish_colour": "Finish colour", "surface_pattern": "Surface pattern",
         "board_tbd": "board and thickness to specify", "chosen_mm": "chosen material: {mm} mm",
@@ -114,6 +115,7 @@ L: dict[str, dict[str, str]] = {
         "original": "كما في التصميم", "callouts": "غير مرسوم لضيق المساحة:", "est": "تقديري", "set": "طقم",
         "id_s": "#", "per_s": "لكل", "total_s": "الكل", "mat_s": "خامة", "qty_col": "العدد",
         "width": "العرض", "height": "الارتفاع", "depth": "العمق", "model_size": "مقاس النموذج", "sized_apart": "كل ضلع بمقاسه", "cross": "المقطع", "measures": "المقاسات",
+        "dia_upper": "قطر علوي", "dia_lower": "قطر سفلي", "uph": "تنجيد",
         "where": "مكانه", "the_piece": "القطعة", "section_view": "مقطع", "detail_view": "عن قرب",
         "unknown_type": "نوع الخامة غير محدد", "surface": "التشطيب", "finish_colour": "لون التشطيب", "surface_pattern": "نقشة السطح",
         "board_tbd": "اللوح والسُمك يُحددان", "chosen_mm": "الخامة المختارة: {mm} مم",
@@ -351,7 +353,11 @@ def dim_text(d: dict[str, Any], T: dict[str, str]) -> str:
     label = d.get("label")
     if d.get("id", "").startswith("overall"):
         return f"{T[{'width': 'w', 'height': 'h', 'depth': 'd'}[label]]} {value}"
-    prefix = {"seat_height": T["seat"], "thickness": T["thk"], "length": T["L"], "cross": T["cross"], "compartment_width": T["clear"], "compartment_height": T["clear"]}.get(label or "")
+    end = str(d.get("id") or "")
+    prefix = {"seat_height": T["seat"], "thickness": T["thk"], "length": T["L"], "cross": T["cross"], "compartment_width": T["clear"], "compartment_height": T["clear"], "diameter": T["dia_upper"] if end.endswith(":upper") else T["dia_lower"] if end.endswith(":lower") else T["dia"]}.get(label or "")
+    if ":uph:" in end:
+        name = {"width": T["width"], "height": T["height"], "depth": T["depth"], "thickness": T["thk"]}.get(label or "", "")
+        prefix = f"{T['uph']} {name}".strip()
     if d.get("id", "").endswith(":rod"):
         prefix = T["rod"]
     text = f"{prefix} {value}" if prefix else value
@@ -446,14 +452,15 @@ class MissingDrawings(ValueError):
 
 
 def manufacturing_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every physical component the report draws (frontend cutRows). Not hardware, upholstery or bedding.
-    An assembly or a fused piece is drawn from its envelope, which is not a cutting size."""
+    """Every permanent physical component the report draws (frontend cutRows). Not hardware, and not soft bedding.
+    An assembly or a fused piece is drawn from its envelope, which is not a cutting size. Upholstery is drawn
+    with its own width, height, depth and thickness."""
     out = []
     for r in rows:
         kind = r.get("kind")
-        if kind in ("hardware", "upholstery") or r.get("group") == "fittings":
+        if kind == "hardware" or r.get("group") == "fittings":
             continue
-        if kind not in ("board", "glass", "leg", "assembly", "decorative"):
+        if kind not in ("board", "glass", "leg", "assembly", "decorative", "upholstery"):
             continue
         out.append(r)
     return out
@@ -548,6 +555,8 @@ def _measure_line(items: list[dict[str, Any]], T: dict[str, str]) -> str:
     parts = []
     for d in items:
         label = {"length": T["L"], "cross": T["cross"], "thickness": T["thk"], "width": T["w"], "height": T["h"], "depth": T["d"]}.get(d.get("label") or "", "")
+        if d.get("label") == "thickness" and d.get("unit") != "mm":
+            label = f"{T['uph']} {T['thk']}"
         unit = T["mm"] if d.get("unit") == "mm" else T["cm"]
         bit = f"{label} {num(float(d.get('value') or 0))} {unit}".strip()
         if d.get("approximate"):
@@ -1370,6 +1379,10 @@ def size_text(row: dict[str, Any], T: dict[str, str], chosen_mm: float | None = 
         return f"{num(d['width'])} × {num(d['height'])} {cm} · {num(d['thickness'])} {mm}"
     if kind == "hardware":
         return f"{T['L']} {num(d['length'])} {cm}" if d.get("length") else T["set"]
+    if kind == "upholstery":
+        names = {"width": T["width"], "height": T["height"], "depth": T["depth"], "thickness": T["thk"]}
+        bits = [f"{names[key]} {num(d[key])}" for key in ("width", "height", "depth", "thickness") if d.get(key)]
+        return f"{T['uph']}: " + " · ".join(bits) + f" {cm}"
     text = f"{num(d.get('width', 0))} × {num(d.get('height', 0))} × {num(d.get('depth', 0))} {cm}"
     return f"{text} ({T['envelope']})" if row.get("envelope") else text
 

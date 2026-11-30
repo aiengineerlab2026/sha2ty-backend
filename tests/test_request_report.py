@@ -504,6 +504,14 @@ def test_an_assembly_is_a_reportable_component():
     assert wo.manufacturing_rows([row, {"ref": "P2", "kind": "hardware", "group": "fittings"}]) == [row]
 
 
+def test_upholstery_is_drawn_and_is_not_a_board_to_cut():
+    row = {"ref": "P1", "kind": "upholstery", "group": "seating", "dims": {"width": 52, "depth": 56, "thickness": 11.3}}
+    assert wo.manufacturing_rows([row, {"ref": "P2", "kind": "hardware", "group": "fittings"}]) == [row]
+    text = wo.dim_text({"id": "seat:uph:thickness:1", "label": "thickness", "value": 11.3, "unit": "cm"}, wo.L["ar"])
+    assert text == "تنجيد سُمك 11.3 سم"
+    assert wo.size_text(row, wo.L["en"]) == "Upholstery: Width 52 · Depth 56 · Thk. 11.3 cm"
+
+
 def test_a_long_name_and_the_overall_size_occupy_different_parts_of_the_header():
     task, cap = load("chair")
     task = copy.deepcopy(task)
