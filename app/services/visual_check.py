@@ -64,19 +64,31 @@ def compare(glb: bytes, photo: bytes, doc: dict[str, Any]) -> dict[str, Any]:
         excluded |= photo_mask(e["quad"])
     spec_by_id = {c["id"]: c for c in analysis.get("components") or []}
     index = {pid: i for i, pid in enumerate(part_ids)}
-    parts, issues = [], []
+    moved = {r["component"]: r.get("reason") for r in (doc.get("coverage") or {}).get("components") or []
+             if r.get("status") == "approximate" and "moved" in str(r.get("reason") or "")}
+    pieces: dict[str, list[str]] = {}  # one reading component built as several parts (a shelf a divider splits)
+    for comp in doc.get("components") or []:
+        if comp.get("analysisId") and comp["id"] in index:
+            pieces.setdefault(comp["analysisId"], []).append(comp["id"])
+    parts, issues, seen = [], [], set()
     for comp in doc.get("components") or []:
         spec = spec_by_id.get(comp.get("analysisId") or "")
         q = quad_of(spec, details.get("bbox")) if spec else None
         if not q or comp.get("kind") in ("back_panel", "base_panel", "side_panel", "top_panel") or comp["id"] not in index or comp.get("hardware"):
             continue  # hardware is compared on its own door (check_hardware): an outline overlap means nothing for a bar
+        if spec["id"] in seen:
+            continue
+        seen.add(spec["id"])
+        if spec["id"] in moved:  # the reading put it where it cannot be (through the drawers): its outline is not the reference
+            parts.append({"component": comp["id"], "judged": False, "reason": moved[spec["id"]]})
+            continue
         in_photo = photo_mask(q)
         if comp.get("kind") == "door_frame":  # a frame is its border: what fills its opening (the mirror) is not it
             for other in doc.get("components") or []:
                 o = spec_by_id.get(other.get("analysisId") or "")
                 if o is not None and other.get("assembly") == comp.get("assembly") and other.get("kind") in ("mirror", "glass"):
                     in_photo &= ~photo_mask(quad_of(o, details.get("bbox")))
-        in_render = ids == index[comp["id"]]
+        in_render = np.isin(ids, [index[p] for p in pieces.get(spec["id"], [comp["id"]])])
         # A thin part (a frame's border, a trim) seen in only a few pixels' width cannot be judged by overlap or colour.
         ys, xs = np.nonzero(in_photo)
         span = (xs.max() - xs.min() + ys.max() - ys.min() + 2) if len(xs) else 1
@@ -118,6 +130,8 @@ def compare(glb: bytes, photo: bytes, doc: dict[str, Any]) -> dict[str, Any]:
         parts.append(entry)
     hardware = check_hardware(doc, analysis, details, size_m)
     issues += hardware["issues"]
+    graph = structure(doc, analysis)
+    issues += graph["issues"]
     design = check_design(doc, analysis, details, size_m, ids, part_ids, photo_mask)
     issues += design["issues"]
     try:
@@ -130,7 +144,67 @@ def compare(glb: bytes, photo: bytes, doc: dict[str, Any]) -> dict[str, Any]:
         issues.append(f"The photo shows {fronts} doors / drawers; the model moves {movers}.")
     return {"checked": True, "view": "front (straightened photo vs orthographic render)", "parts": parts, "issues": issues,
             "meanIoU": round(float(np.mean([p["iou"] for p in parts if "iou" in p])), 3) if any("iou" in p for p in parts) else None, "hardware": hardware["parts"],
-            "design": design["metrics"], "corrections": design["corrections"], "silhouette": silhouette, "_images": (flat, img)}
+            "design": design["metrics"], "corrections": design["corrections"] + graph["corrections"], "silhouette": silhouette, "structure": graph["metrics"],
+            "_images": (flat, img)}
+
+
+STRUCTURE_KINDS = ("drawer_front", "hanging_rail", "led_strip", "sliding_door", "door", "shelf", "divider")
+
+
+def structure(doc: dict[str, Any], analysis: dict[str, Any]) -> dict[str, Any]:
+    """The model's assembly graph against the reading's: what the reading lists that the model lacks (missing), what
+    the model adds that the reading does not (unexpected: inferred boards), the compartments, the count of each
+    structural kind, and each partition's ends against the boards the reading says they meet. A mismatch the
+    assembly can fix (an end at the wrong board) is returned as a correction."""
+    cov = doc.get("coverage") or {}
+    comps = analysis.get("components") or []
+    built = doc.get("components") or []
+    layout = doc.get("layout") or {}
+    missing = [r for r in cov.get("components") or [] if r["status"] == "unsupported"]
+    boards = {b["id"]: b for b in layout.get("boards") or []}
+    unexpected = [b["id"] for b in boards.values() if b.get("evidence") == "inferred" and not any(c["id"] == b["id"] for c in comps)]
+    status = {r["component"]: r["status"] for r in cov.get("components") or []}
+    counts = {}
+    for k in STRUCTURE_KINDS:
+        said = [c["id"] for c in comps if c.get("kind") == k]
+        made = sum(1 for cid in said if status.get(cid, "reconstructed") not in ("unsupported", "excluded")) if cov else \
+            len({c.get("analysisId") or c["id"] for c in built if c.get("kind") == k})
+        if said or made:
+            counts[k] = {"reading": len(said), "model": made}
+    leaves = _leaves(layout.get("compartments"))
+    reading = analysis.get("layout") if isinstance(analysis.get("layout"), dict) else {}  # older readings: a list of rows
+    said = [c for c in reading.get("compartments") or [] if isinstance(c, dict)]
+    said_leaves = [c for c in said if not any(o.get("parent") == c.get("id") for o in said)]
+    issues, corrections, ends = [], [], []
+    for r in missing:
+        issues.append(f"{r.get('name') or r['component']}: not in the model ({r.get('reason') or 'unsupported'}).")
+    for k, v in counts.items():
+        if v["model"] < v["reading"] and k not in ("shelf", "divider"):
+            issues.append(f"The photo shows {v['reading']} {k.replace('_', ' ')}(s); the model has {v['model']}.")
+    if said_leaves and leaves and abs(len(said_leaves) - len(leaves)) >= 2:
+        issues.append(f"The reading divides the interior into {len(said_leaves)} compartments; the model into {len(leaves)}.")
+    for c in comps:
+        named = [x for x in c.get("endsAt") or [] if x]
+        b = boards.get(c["id"])
+        if not named or b is None:
+            continue
+        met = {(e or {}).get("to") for e in (b.get("ends") or {}).values()}
+        met |= {(boards.get(m) or {}).get("part") for m in list(met)}
+        wrong = [x for x in named if x not in met and x in boards]
+        ends.append({"component": c["id"], "said": named, "met": sorted(m for m in met if m), "agrees": not wrong})
+        if wrong:
+            corrections.append({"op": "divider_endpoint", "component": c["id"], "endsAt": named})
+    return {"issues": issues, "corrections": corrections,
+            "metrics": {"missing": [r["component"] for r in missing], "unexpected": unexpected, "counts": counts, "compartments": len(leaves),
+                        **({"readingCompartments": len(said_leaves)} if said_leaves else {}), "ends": ends,
+                        "coverage": cov.get("counts")}}
+
+
+def _leaves(nodes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """The compartments nothing further divides (the layout's list, each naming its parent)."""
+    nodes = [n for n in nodes or [] if isinstance(n, dict)]
+    parents = {n.get("parent") for n in nodes}
+    return [n for n in nodes if n.get("id") not in parents]
 
 
 DETAIL_PX = 20  # fewer of the handle's own pixels than this in the photo: too little detail to call a mismatch
@@ -239,7 +313,8 @@ def check_design(doc: dict[str, Any], analysis: dict[str, Any], details: dict[st
             shown[c["id"]] = photo_mask(spec["quad"])
     index = {pid: i for i, pid in enumerate(part_ids)}
     for c in comps:
-        if c["id"] in shown or c["id"] not in index or c.get("hardware") or c.get("kind") in ("side_panel", "back_panel", "top_panel", "base_panel"):
+        inside = c.get("host") or c.get("kind") in ("led_strip", "hanging_rail", "track", "drawer_box")  # always over another part, seen from the front
+        if c["id"] in shown or inside or c["id"] not in index or c.get("hardware") or c.get("kind") in ("side_panel", "back_panel", "top_panel", "base_panel"):
             continue
         mine = ids == index[c["id"]]
         if mine.sum() < 20:

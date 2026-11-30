@@ -736,6 +736,11 @@ async def generate_model(
         remaining = await take_try(request, user_id, provider, settings)
         spec = prespec or await read_spec(request, settings, raw, mime, category, title, kind, lang)
         spec_doc = spec.model_dump(mode="json") if spec else None
+        detail_info: dict = {"called": False}
+        todo = await run_in_threadpool(furniture_spec.needs_detail, spec_doc, raw) if settings.hybrid_detail_crops and spec_doc and spec_doc.get("analysis") else []
+        if todo:
+            model = await vision.current_model(settings, request.app.state.auth_http)
+            spec_doc, detail_info = await furniture_spec.detail(spec_doc, raw, mime, settings, vision.client_for(request.app.state, model), model, todo)
         glb, doc = await run_in_threadpool(hybrid.build_corrected, raw, spec_doc, category, kind or None, mode, (width_m, height_m, depth_m)) if spec_doc \
             else (None, {"reason": "The photo could not be read."})
         if glb is not None:
@@ -749,7 +754,9 @@ async def generate_model(
         else:
             details = spec.details if spec else preread
             images = doc.pop("_pendingImages", {})
-            doc["cost"] = {"visionCalls": "at most 1 (the photo's spec, cached per photo)" + (" + 1 visual review" if doc.get("visionReview", {}).get("called") else ""),
+            doc["detailCrops"] = detail_info
+            doc["cost"] = {"visionCalls": "at most 1 (the photo's spec, cached per photo)" + (" + 1 detail look" if detail_info.get("called") else "")
+                           + (" + 1 visual review" if doc.get("visionReview", {}).get("called") else ""),
                            "meshGeneratorCalls": 0, "visualCorrectionRebuilds": len((doc.get("visualCorrection") or {}).get("rounds") or [])}
             doc["structureSpec"] = {"category": category, "kind": kind or None}
             try:

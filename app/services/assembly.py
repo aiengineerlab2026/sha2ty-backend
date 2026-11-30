@@ -25,6 +25,8 @@ from typing import Any
 
 import numpy as np
 
+from app.services import layout
+
 BOARD = 0.018
 BACK = 0.006
 DOOR = 0.018
@@ -32,6 +34,7 @@ SLIDING = 0.02
 PANE = 0.004
 TRACK_GAP = 0.006  # between two sliding tracks
 OVERLAP = 0.04  # sliding doors overlap this much
+EQUAL_DOORS = 0.06  # sliding doors filling an opening within this share of one width: one door size
 SNAP = 0.05  # two fronts this close (share of the width) are neighbours meeting at one seam
 # Construction fallbacks, used only where the photo gives no measurement (never imposed on what it shows):
 SNAP_EDGE = 0.02  # a front's edge this close (share of the size) to the opening meets it; wider gaps are the design's
@@ -41,6 +44,15 @@ PLINTH_MIN = 0.012  # a thin bottom edge
 PLINTH_SETBACK = 0.03  # a recessed plinth stands this far behind the front
 EVIDENCE = 0.5  # a design measurement below this confidence is not used
 HANDLE_PROUD = 0.025
+TRACK_H = 0.012  # a sliding track's profile height
+RUNNER = 0.0125  # a drawer runner, each side of the drawer box
+DRAWER_WALL = 0.012  # a drawer box's sides, back and bottom (estimated: the photo never shows them)
+DRAWER_DEPTH = 0.5  # the deepest drawer box; less where the carcass is shallower
+DRAWER_CLEAR = 0.02  # behind a drawer box, before the back panel
+RAIL_R = 0.0125  # a hanging rail's radius (services/wardrobe.py)
+RAIL_CUP = 0.02  # the radius of the cups that carry it at each end
+LED_W, LED_T = 0.012, 0.004  # an LED strip profile's width and thickness
+LED_COLOUR = "#FFE3B5"  # warm white, when the photo does not show the light's colour
 
 FRONT_KINDS = {"door", "sliding_door", "drawer_front", "fixed_panel"}
 CARCASS_KINDS = {"side_panel", "top_panel", "crown_trim", "base_panel", "plinth", "back_panel"}
@@ -182,6 +194,101 @@ def _snap(value: float, targets: list[float], tol: float) -> float:
     return min(near, key=lambda t: abs(t - value)) if near else value
 
 
+def is_sliding(c: dict[str, Any]) -> bool:
+    """A door that slides sideways on a track (a drawer slides too, but out: it is not a sliding door)."""
+    motion = c.get("motion") or {}
+    return c.get("kind") == "sliding_door" or (c.get("kind") == "door" and motion.get("type") == "slide" and motion.get("direction") in (None, "left", "right"))
+
+
+_ROLE_WORDS = (("led_strip", r"\b(led|leds|light|lights|lighting|lamp|illuminat\w*)\b"), ("track", r"\b(track|guide rail|runner)s?\b"),
+               ("bracket", r"\bbrackets?\b"), ("hanging_rail", r"\b(hanging|clothes|coat|rod|rail|pole)s?\b"),
+               ("decorative_strip", r"\b(strip|inlay|trim strip)s?\b"))
+ACCESSORY_TYPES = ("hanging_rail", "track", "led_strip", "bracket", "decorative_strip")
+
+
+def accessory_role(c: dict[str, Any]) -> str | None:
+    """What an accessory is: the reading's accessoryType, its kind, else its name (a rail inside a wardrobe hangs
+    clothes; a rail under its doors is their track)."""
+    said = str(c.get("accessoryType") or "").lower()
+    if said in ACCESSORY_TYPES:
+        return said
+    kind = c.get("kind")
+    if kind in ("led_strip", "hanging_rail", "track"):
+        return kind
+    if kind not in ("rail", "other", "accessory", "lighting"):
+        return None
+    words = _words(c)
+    for role, pattern in _ROLE_WORDS:
+        if re.search(pattern, words):
+            return role
+    return "led_strip" if kind == "lighting" else "hanging_rail" if kind == "rail" else None
+
+
+def _track_of(sliders: list[dict[str, Any]], rects: dict[str, list[float]], W: float) -> dict[str, int]:
+    """Each sliding door's track (0: the front one): the reading's when it gives every door's; else neighbours
+    (overlapping or side by side) on alternate tracks, the widest-looking door in front (it hides the others' edges)."""
+    said: dict[str, int] = {}
+    for c in sliders:
+        t = c.get("track")
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and 0 <= t <= 3:
+            said[c["id"]] = int(t)
+        elif t in ("front", "back"):
+            said[c["id"]] = 0 if t == "front" else 1
+    if len(said) == len(sliders):
+        return said
+    order = sorted(sliders, key=lambda c: rects[c["id"]][0])
+    out: dict[str, int] = {}
+    for prev, c in zip([None, *order], order):
+        out[c["id"]] = 0 if prev is None or rects[c["id"]][0] > rects[prev["id"]][2] + SNAP else 1 - out[prev["id"]]
+    widest = max(order, key=lambda c: rects[c["id"]][2] - rects[c["id"]][0])
+    if out[widest["id"]] == 1:
+        out = {k: 1 - v for k, v in out.items()}
+    return out
+
+
+def _place_sliding(sliders: list[dict[str, Any]], rects: dict[str, list[float]], tracks: dict[str, int], opening: tuple[float, float, float, float],
+                   front_z: float, W: float, H: float) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], str]:
+    """Sliding doors as photographed: each its own width and place, edges meeting the opening where the photo puts them
+    there (doors filling the opening within EQUAL_DOORS of one width are one size: the photo's error, not the design). Neighbours on different tracks overlap (the rear door runs OVERLAP under the front
+    one's edge, which stays where the photo shows it); on one track they meet."""
+    ox0, ox1, oy0, oy1 = opening
+    order = sorted(sliders, key=lambda c: rects[c["id"]][0])
+    xs = {c["id"]: [_snap(-W / 2 + rects[c["id"]][0] * W, [ox0, ox1], SNAP_EDGE * W), _snap(-W / 2 + rects[c["id"]][2] * W, [ox0, ox1], SNAP_EDGE * W)] for c in order}
+    for a, b in zip(order, order[1:]):
+        ra, rb = xs[a["id"]], xs[b["id"]]
+        if rb[0] > ra[1] + SNAP * W:
+            continue  # a gap the photo shows between them
+        seam = (ra[1] + rb[0]) / 2
+        if tracks[a["id"]] == tracks[b["id"]]:
+            ra[1], rb[0] = seam - 0.001, seam + 0.001
+        elif tracks[a["id"]] < tracks[b["id"]]:
+            ra[1], rb[0] = seam, seam - OVERLAP
+        else:
+            ra[1], rb[0] = seam + OVERLAP, seam
+    # A run of doors filling the opening whose widths differ by no more than a photo's error: one door size, as made.
+    ws = [xs[c["id"]][1] - xs[c["id"]][0] for c in order]
+    contiguous = all(xs[b["id"]][0] <= xs[a["id"]][1] + 0.002 for a, b in zip(order, order[1:]))
+    if len(order) > 1 and contiguous and abs(xs[order[0]["id"]][0] - ox0) < 1e-6 and abs(xs[order[-1]["id"]][1] - ox1) < 1e-6 \
+            and (max(ws) - min(ws)) <= EQUAL_DOORS * float(np.mean(ws)):
+        laps = [xs[a["id"]][1] - xs[b["id"]][0] for a, b in zip(order, order[1:])]
+        w = (ox1 - ox0 + sum(laps)) / len(order)
+        x = ox0
+        for i, c in enumerate(order):
+            xs[c["id"]] = [x, x + w]
+            x += w - (laps[i] if i < len(laps) else 0)
+    placed = {}
+    for c in order:
+        r = rects[c["id"]]
+        x0, x1 = max(min(xs[c["id"]]), ox0), min(max(xs[c["id"]]), ox1)
+        y1 = min(_snap(H - r[1] * H, [oy1], SNAP_FULL * H), oy1)
+        y0 = max(_snap(H - r[3] * H, [oy0], SNAP_FULL * H), oy0)
+        z1 = front_z - tracks[c["id"]] * (SLIDING + TRACK_GAP)
+        placed[c["id"]] = (np.array([x0, y0, z1 - SLIDING]), np.array([x1, y1, z1]))
+    n = max(tracks.values()) + 1
+    widths = ", ".join(f"{placed[c['id']][1][0] - placed[c['id']][0][0]:.2f}" for c in order)
+    return placed, f"{len(order)} sliding door(s) on {n} track(s), widths as photographed ({widths} m)."
+
+
 def is_storage(family: str, comps: list[dict[str, Any]]) -> bool:
     kinds = {c.get("kind") for c in comps}
     return family in STORAGE or bool(kinds & (CARCASS_KINDS | {"door", "sliding_door", "drawer_front", "shelf"})) and "tabletop" not in kinds
@@ -252,6 +359,12 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
     if base_m and base_m["type"] in ("none", "legs") and not (plinth and valid_quad(plinth.get("quad"))):
         plinth_h = 0.0
     plinth_h = float(np.clip(plinth_h, PLINTH_MIN, 0.2 * H)) if plinth_h else 0.0
+    legs = [c for c in kinds.get("leg", []) if rect(c)]
+    legs_h = 0.0
+    if legs and not (plinth and valid_quad(plinth.get("quad"))):
+        # Legs the photo shows carry the carcass: it stands on them (no plinth under it).
+        legs_h = float(np.clip(max((rect(c)[3] - max(rect(c)[1], 0)) * H for c in legs), 0.03, 0.3 * H))
+        plinth_h = 0.0
     if plinth_h and plinth is None:
         plinth = {"id": "plinth", "name": "Plinth", "kind": "plinth", "color": None}
     setback = PLINTH_SETBACK if base_m and base_m["type"] == "recessed_plinth" else 0.0
@@ -259,9 +372,16 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
     full_height = bool(doors_m.get("fullHeight")) and _conf(doors_m) >= EVIDENCE
     front_z = D / 2
     # The front zone: the depth the fronts occupy at the front of the carcass. Top, base, back and shelves stop behind it
-    # so no door ever runs through them; the sides frame it, the crown and plinth close it above and below.
-    two_tracks = sum(1 for c in comps if c.get("kind") == "sliding_door" or (c.get("motion") or {}).get("type") == "slide") >= 2
-    zone = (2 * SLIDING + TRACK_GAP) if two_tracks else DOOR
+    # so no door ever runs through them; the sides frame it, the crown and plinth close it above and below. Sliding
+    # doors run on their tracks at the very front; every other front (drawers, hinged doors) sits behind the tracks so a
+    # sliding door passes in front of it.
+    sliders = [c for c in comps if is_sliding(c) and (c["id"] in logical or c in physical) and rect(c)]
+    tracks = _track_of(sliders, {c["id"]: rect(c) for c in sliders}, W) if sliders else {}
+    n_tracks = max(tracks.values(), default=-1) + 1
+    others = any(c.get("kind") in FRONT_KINDS and not is_sliding(c) for c in comps)
+    slide_zone = n_tracks * SLIDING + max(n_tracks - 1, 0) * TRACK_GAP
+    behind = slide_zone + TRACK_GAP if n_tracks else 0.0  # how far the other fronts sit behind the front face
+    zone = (behind + DOOR) if (others or not n_tracks) else slide_zone
     inner_front = front_z - zone
     sides = {"left": None, "right": None}
     for c in kinds.get("side_panel", []):
@@ -276,7 +396,7 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
         x0, x1 = (-W / 2, -W / 2 + BOARD) if sign < 0 else (W / 2 - BOARD, W / 2)
         inferred = c is None or c.get("visibility") == "inferred"
         parts.append(_part(c, c["id"] if c else f"side_{side}", (c or {}).get("name") or f"{side.title()} side panel", "side_panel",
-                           [x0, 0, -D / 2], [x1, H, front_z], estimated=inferred, assembly="carcass"))
+                           [x0, legs_h, -D / 2], [x1, H, front_z], estimated=inferred, assembly="carcass"))
         if inferred:
             notes.append(f"{side.title()} side panel inferred (not seen).")
     top = (kinds.get("top_panel") or [None])[0]
@@ -290,7 +410,7 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
                            [-W / 2 + BOARD, H - crown_h, front_z - BOARD], [W / 2 - BOARD, H - (BOARD if crown_h > 2 * BOARD else 0), front_z], assembly="carcass",
                            material_from=crown["id"] if located else None, estimated=not located, evidence=crown["id"] if located else None))
     base = (kinds.get("base_panel") or [None])[0]
-    base_y = plinth_h
+    base_y = plinth_h or legs_h
     parts.append(_part(base, base["id"] if base else "base_panel", (base or {}).get("name") or "Base panel", "base_panel",
                        [-W / 2 + BOARD, base_y, -D / 2], [W / 2 - BOARD, base_y + BOARD, inner_front],
                        estimated=base is None or base.get("visibility") == "inferred", assembly="carcass"))
@@ -306,31 +426,45 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
     # ---- the opening the fronts fill ----
     ox0, ox1 = -W / 2 + BOARD, W / 2 - BOARD
     oy0, oy1 = base_y + BOARD if not plinth_h else plinth_h, H - crown_h
+    outcomes: dict[str, dict[str, Any]] = {}
+
+    def outcome(cid: str, status: str, reason: str | None = None, **extra) -> None:
+        outcomes[cid] = {"status": status, **({"reason": reason} if reason else {}), **extra}
+
     fronts: list[tuple[dict[str, Any], list[float]]] = []
     for c in comps:  # a front is a physical front part, or a logical door assembly (its frame and pane are placed in it)
         is_front = c.get("kind") in FRONT_KINDS and (c["id"] in logical or c in physical)
         if is_front and rect(c):
             fronts.append((c, rect(c)))
-    sliding = [c for c, _ in fronts if c.get("kind") == "sliding_door" or (c.get("motion") or {}).get("type") == "slide"]
-    xs_targets = [ox0, ox1]
+    roles = {c["id"]: accessory_role(c) for c in physical}
+    # Sliding tracks (on evidence: a track the reading lists): the doors stand on the bottom one, hang under the top one.
+    track_y = {"bottom": None, "top": None}
+    for c in (c for c in physical if roles[c["id"]] == "track"):
+        r = rect(c)
+        if not n_tracks:
+            outcome(c["id"], "unsupported", "a track with no sliding door on it")
+            continue
+        where = "top" if r and (r[1] + r[3]) / 2 < 0.5 else "bottom"
+        if track_y[where] is not None:
+            outcome(c["id"], "excluded", f"the {where} track is already built")
+            continue
+        y0t, y1t = (oy0, oy0 + TRACK_H) if where == "bottom" else (oy1 - TRACK_H, oy1)
+        track_y[where] = c["id"]
+        parts.append(_part(c, c["id"], c.get("name") or f"{where.title()} track", "track", [ox0, y0t, front_z - slide_zone], [ox1, y1t, front_z],
+                           assembly="carcass"))
+        outcome(c["id"], "reconstructed", f"{where} track along the opening, {n_tracks} running groove(s)")
+    t_lo = oy0 + (TRACK_H + 0.001 if track_y["bottom"] else 0.0)
+    t_hi = oy1 - (TRACK_H + 0.001 if track_y["top"] else 0.0)
     placed: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    if len(sliding) >= 2 and len(sliding) == len([c for c, _ in fronts if c.get("kind") in ("door", "sliding_door")]):
-        # Sliding doors: the same width, overlapping, on alternating tracks; the photo's order left to right.
-        order = sorted(sliding, key=lambda c: rect(c)[0])
-        n = len(order)
-        width = (ox1 - ox0 + (n - 1) * OVERLAP) / n
-        visible = [rect(c)[2] - rect(c)[0] for c in order]
-        front_first = int(np.argmax(visible[:2])) if n == 2 else 0  # the wider-looking one is on the front track
-        for i, c in enumerate(order):
-            x0 = ox0 + i * (width - OVERLAP)
-            on_front = (i % 2) == (front_first % 2)
-            z1 = front_z - (0 if on_front else SLIDING + TRACK_GAP)
-            placed[c["id"]] = (np.array([x0, oy0, z1 - SLIDING]), np.array([x0 + width, oy1, z1]))
-        notes.append(f"{n} sliding doors: equal widths ({width:.2f} m), overlapping {OVERLAP * 100:.0f} cm on two tracks.")
+    if sliders:
+        got, note = _place_sliding(sliders, {c["id"]: rect(c) for c in sliders}, tracks, (ox0, ox1, t_lo, t_hi), front_z, W, H)
+        placed.update(got)
+        notes.append(note)
+    others_z = front_z - behind
     seams: dict[tuple[str, str], float] = {}
     for c, r in fronts:  # neighbours side by side meet at the middle of the seam between them
         for o, q in fronts:
-            if o is c or abs(q[0] - r[2]) > SNAP or min(r[3], q[3]) - max(r[1], q[1]) < 0.3 * (r[3] - r[1]):
+            if o is c or c["id"] in placed or o["id"] in placed or abs(q[0] - r[2]) > SNAP or min(r[3], q[3]) - max(r[1], q[1]) < 0.3 * (r[3] - r[1]):
                 continue
             seams[(c["id"], "right")] = seams[(o["id"], "left")] = x_of((r[2] + q[0]) / 2)
     for c, r in fronts:
@@ -339,13 +473,95 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
         # Edges meet the opening only when the photo puts them there (within SNAP_EDGE); an intentional gap, a shorter
         # door or an unequal width stays as measured. Full-height doors (measured) meet the top and bottom.
         tol_y = SNAP_FULL if full_height and c.get("kind") in ("door", "sliding_door") else SNAP_EDGE
-        x0 = seams.get((c["id"], "left"), _snap(x_of(r[0]), xs_targets, SNAP_EDGE * W))
-        x1 = seams.get((c["id"], "right"), _snap(x_of(r[2]), xs_targets, SNAP_EDGE * W))
+        x0 = seams.get((c["id"], "left"), _snap(x_of(r[0]), [ox0, ox1], SNAP_EDGE * W))
+        x1 = seams.get((c["id"], "right"), _snap(x_of(r[2]), [ox0, ox1], SNAP_EDGE * W))
         y1 = _snap(y_of(r[1]), [oy1], tol_y * H)
         y0 = _snap(y_of(r[3]), [oy0], tol_y * H)
         x0, x1 = max(min(x0, x1), ox0), min(max(x0, x1), ox1)
         y0, y1 = max(min(y0, y1), oy0), min(max(y0, y1), oy1)
-        placed[c["id"]] = (np.array([x0 + 0.001, y0 + 0.001, front_z - DOOR]), np.array([x1 - 0.001, y1 - 0.001, front_z]))
+        placed[c["id"]] = (np.array([x0 + 0.001, y0 + 0.001, others_z - DOOR]), np.array([x1 - 0.001, y1 - 0.001, others_z]))
+
+    # ---- inside the carcass: the boards solved as one layout, and the compartments they bound ----
+    board = {p["kind"]: p for p in parts if p["kind"] in ("base_panel", "top_panel", "back_panel")}
+    iy0 = float(board["base_panel"]["hi"][1]) if "base_panel" in board else base_y + BOARD
+    iy1 = float(board["top_panel"]["lo"][1]) if "top_panel" in board else H - BOARD
+    iz0 = float(board["back_panel"]["hi"][2]) if "back_panel" in board else -D / 2 + BACK
+    iz1 = inner_front - 0.005
+    side_ids = {("left" if p["lo"][0] < 0 else "right"): p["id"] for p in parts if p["kind"] == "side_panel"}
+    wall_ids = {**side_ids, "base": board.get("base_panel", {}).get("id"), "top": board.get("top_panel", {}).get("id")}
+    observed = []
+    for kind, orient in (("divider", "v"), ("shelf", "h")):
+        for c in kinds.get(kind, []):
+            r = rect(c)
+            if not r:
+                outcome(c["id"], "unsupported", "its position is not visible in the photo")
+                continue
+            observed.append({"id": c["id"], "orient": orient, "rect": [x_of(r[0]), y_of(r[3]), x_of(r[2]), y_of(r[1])], "spec": c})
+    occluders = [[float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1]), cid, (by_id.get(cid) or {}).get("kind")] for cid, (lo, hi) in placed.items()]
+    solved = layout.solve(observed, (ox0, iy0, ox1, iy1), wall_ids, occluders, W, H, BOARD)
+    notes += solved["notes"]
+    pieces: dict[str, int] = {}
+    for b in solved["boards"]:
+        if b.wall:
+            continue
+        c = b.spec or {}
+        origin = b.split_from or b.id
+        pieces[origin] = pieces.get(origin, 0) + 1
+        name = c.get("name") or origin
+        if b.split_from:
+            name = f"{name} ({pieces[origin]})"
+        lo, hi = ([b.lo, b.a, iz0], [b.hi, b.b, iz1]) if b.orient == "v" else ([b.a, b.lo, iz0], [b.b, b.hi, iz1])
+        parts.append(_part(c, b.id, name, "divider" if b.orient == "v" else "shelf", lo, hi, assembly="carcass",
+                           estimated=b.evidence == "inferred", board=b.record()))
+        how = {e["how"] for e in b.ends.values() if e}
+        moved = next((r for r in solved["repaired"] if r["board"] == b.id and r["type"] == "relocated"), None)
+        reason = ("moved off the drawers the reading put it through, onto the line its neighbours end on" if moved else
+                  "cut where a divider passes through it" if "split" in how else
+                  "an end hidden behind a front reaches the next support (inferred)" if "occluded" in how else
+                  "an end reaches the nearest support (the photo shows it short of one)" if "extended" in how else None)
+        prev = outcomes.get(origin)
+        status = "approximate" if reason else "reconstructed"
+        if b.evidence == "inferred" and not b.spec.get("box") and not b.spec.get("quad"):
+            status, reason = "inferred", "implied by the boards that end on it (not listed by the reading)"
+        if prev is None or status == "approximate":
+            outcome(origin, status, reason or (prev or {}).get("reason"), parts=[*((prev or {}).get("parts") or []), b.id])
+        else:
+            prev.setdefault("parts", []).append(b.id)
+    tree = layout.compartments(solved["boards"], (ox0, iy0, ox1, iy1), (iz0, iz1), board.get("back_panel", {}).get("id"))
+    tol_x, tol_y = solved["tolerance"]["x"], solved["tolerance"]["y"]
+    leaf_of: dict[str, dict[str, Any]] = {}
+
+    # ---- drawers: each inside its compartment, the stack's seams shared, a box behind every front ----
+    drawers = [c for c, _ in fronts if c.get("kind") == "drawer_front" and c["id"] in placed and c["id"] not in logical]
+    stacks: dict[str, list[dict[str, Any]]] = {}
+    for c in drawers:
+        lo, hi = placed[c["id"]]
+        leaf = layout.leaf_at(tree, float(lo[0] + hi[0]) / 2, float(lo[1] + hi[1]) / 2)
+        if leaf is not None:
+            leaf_of[c["id"]] = leaf
+            stacks.setdefault(leaf["id"], []).append(c)
+    for group in stacks.values():
+        (lx0, ly0, _), (lx1, ly1, _) = leaf_of[group[0]["id"]]["bounds"]["lo"], leaf_of[group[0]["id"]]["bounds"]["hi"]
+        group.sort(key=lambda c: placed[c["id"]][0][1])
+        for c in group:
+            lo, hi = placed[c["id"]]
+            # An inset drawer's sides meet its compartment's boards where the photo puts them there; an overlay one
+            # reaches at most half over a board (two neighbours meet on it), never into the next compartment.
+            lo[0] = lx0 + 0.002 if abs(lo[0] - lx0) <= tol_x else max(lo[0], lx0 - BOARD / 2)
+            hi[0] = lx1 - 0.002 if abs(hi[0] - lx1) <= tol_x else min(hi[0], lx1 + BOARD / 2)
+            lo[1], hi[1] = max(lo[1], ly0 - BOARD / 2), min(hi[1], ly1 + BOARD / 2)
+        for a, b in zip(group, group[1:]):
+            alo, ahi = placed[a["id"]]
+            blo, bhi = placed[b["id"]]
+            if blo[1] - ahi[1] <= 0.03 * H:
+                seam = float(ahi[1] + blo[1]) / 2
+                ahi[1], blo[1] = seam - 0.001, seam + 0.001
+        first, last = placed[group[0]["id"]], placed[group[-1]["id"]]
+        if abs(first[0][1] - ly0) <= SNAP_EDGE * H:
+            first[0][1] = ly0 + 0.002
+        if abs(last[1][1] - ly1) <= SNAP_EDGE * H:
+            last[1][1] = ly1 - 0.002
+
     for c, r in fronts:
         lo, hi = placed[c["id"]]
         kind = c.get("kind") or "door"
@@ -375,6 +591,7 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
                                    "door_frame", lo, [hi[0], hi[1], hi[2] - PANE], geometry="panel", assembly=c["id"], mover_of=c["id"], frameless=True))
                 parts.append(_part(panes[0], panes[0]["id"], panes[0].get("name") or "Mirror", panes[0].get("kind") or "mirror",
                                    [lo[0] + 0.001, lo[1] + 0.001, hi[2] - PANE + 0.0005], [hi[0] - 0.001, hi[1] - 0.001, hi[2]], geometry="pane", assembly=c["id"]))
+                outcome(c["id"], "reconstructed")
                 continue
             parts.append(_part(frame_spec, frame["id"] if frame else f"{c['id']}_frame", (frame or {}).get("name") or f"{c.get('name') or c['id']} frame",
                                "door_frame", lo, hi, geometry="frame" if opening else "panel", opening=opening, assembly=c["id"],
@@ -387,9 +604,32 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
                 parts.append(_part(pane, pane["id"], pane.get("name") or "Mirror", pane.get("kind") or "mirror",
                                    [ox_0, oy_0, mid - PANE / 2], [ox_1, oy_1, mid + PANE / 2], geometry="pane", assembly=c["id"]))
                 break  # one pane fills one opening; a second listed pane is the same glass seen twice
+            outcome(c["id"], "reconstructed")
         else:
+            extra = {"track": tracks[c["id"]]} if c["id"] in tracks else {}
             parts.append(_part(c, c["id"], c.get("name") or c["id"], kind, lo, hi, mouldings=c.get("mouldings") or [], mover_of=c["id"],
-                               assembly=c.get("assembly")))
+                               assembly=c.get("assembly"), compartment=(leaf_of.get(c["id"]) or {}).get("id"), **extra))
+            outcome(c["id"], "reconstructed", f"in compartment {leaf_of[c['id']]['id']}" if c["id"] in leaf_of else None)
+    hosts = {p["id"]: p for p in parts}
+    for c in drawers:
+        leaf = leaf_of.get(c["id"])
+        front = hosts.get(c["id"])
+        if leaf is None or front is None:
+            continue
+        lo, hi = front["lo"], front["hi"]
+        (lx0, ly0, _), (lx1, ly1, _) = leaf["bounds"]["lo"], leaf["bounds"]["hi"]
+        runner = RUNNER if min(hi[0], lx1) - max(lo[0], lx0) > 0.25 else RUNNER / 2
+        bx0, bx1 = max(lo[0], lx0) + runner, min(hi[0], lx1) - runner
+        by0 = max(lo[1] + 0.015, ly0 + 0.005)
+        by1 = min(hi[1] - 0.015, ly1 - 0.005, by0 + 0.8 * (hi[1] - lo[1]))
+        bz1 = float(lo[2])
+        bz0 = max(iz0 + DRAWER_CLEAR, bz1 - DRAWER_DEPTH)
+        if bx1 - bx0 < 0.06 or by1 - by0 < 0.04 or bz1 - bz0 < 0.1:
+            notes.append(f"{c.get('name') or c['id']}: no room for a drawer box behind it.")
+            continue
+        parts.append(_part(None, f"{c['id']}_box", f"{c.get('name') or c['id']} box", "drawer_box", [bx0, by0, bz0], [bx1, by1, bz1],
+                           geometry="drawer_box", host=c["id"], estimated=True, walls=DRAWER_WALL, compartment=leaf["id"]))
+        front["travel_max"] = round(0.85 * (bz1 - bz0), 4)
 
     # ---- hardware: on its owner's mounting surface, sized from the photo, its depth by type ----
     hosts = {p["id"]: p for p in parts}
@@ -405,14 +645,34 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
         r = rect(c)
         if not r:
             notes.append(f"{c.get('name') or 'A handle'}: its position is not visible in the photo, so it is not built.")
+            outcome(c["id"], "unsupported", "its position is not visible in the photo")
             continue
         cx, cy = x_of((r[0] + r[2]) / 2), y_of((r[1] + r[3]) / 2)
         on = lambda p: p["lo"][0] - 0.01 <= cx <= p["hi"][0] + 0.01 and p["lo"][1] - 0.01 <= cy <= p["hi"][1] + 0.01  # noqa: E731
-        # Owner: the reading's (its assembly or relation), resolved to a physical mounting part, when the handle really
-        # lies on it (a handle by the line between two doors can be tied to the wrong one); else the front it lies on.
+        # Owner: the reading's (its assembly or relation), resolved to a physical mounting part, when the handle lies
+        # on it; else the front it lies on (a relation to the neighbouring door is the reading's slip); lying on no
+        # front at all (its box slightly misplaced), it goes onto the owner the reading names, keeping its size.
         said = next((m for t in [c.get("assembly"), *[x.get("target") for x in c.get("relations") or []]] if (m := mount_of(t)) is not None), None)
-        host = said if said is not None and on(said) else next((p for p in parts if p.get("mover_of") and on(p)), None)
+        lies_on = next((p for p in parts if p.get("mover_of") and on(p)), None)
         hw = hardware_of(c, r, W, H)
+        status, reason = "reconstructed", None
+        if said is not None and not on(said) and lies_on is not None:
+            host = lies_on
+            status, reason = "approximate", f"on {lies_on['id']}, where the photo shows it (the reading named {said['id']})"
+        elif said is not None and not on(said):
+            host = said
+            dx = float(host["lo"][0] + host["hi"][0]) / 2 - cx if not host["lo"][0] <= cx <= host["hi"][0] else 0.0
+            dy = float(host["lo"][1] + host["hi"][1]) / 2 - cy if not host["lo"][1] <= cy <= host["hi"][1] else 0.0
+            hw.update(x0=hw["x0"] + dx, x1=hw["x1"] + dx, y0=hw["y0"] + dy, y1=hw["y1"] + dy)
+            for a, (k0, k1) in ((0, ("x0", "x1")), (1, ("y0", "y1"))):
+                room = 0.9 * float(host["hi"][a] - host["lo"][a])
+                if hw[k1] - hw[k0] > room:
+                    m = (hw[k0] + hw[k1]) / 2
+                    hw[k0], hw[k1] = m - room / 2, m + room / 2
+            hw["length"] = round(max(hw["x1"] - hw["x0"], hw["y1"] - hw["y0"]), 4) if hw["type"] == "bar" else hw["length"]
+            status, reason = "approximate", "placed on its own front (the photo's position lay off it)"
+        else:
+            host = said if said is not None else lies_on
         z0 = host["hi"][2] if host else front_z
         if hw["type"] == "recessed":
             lo, hi = [hw["x0"], hw["y0"], z0 - 0.008], [hw["x1"], hw["y1"], z0]
@@ -421,41 +681,121 @@ def assemble(analysis: dict[str, Any], details: dict[str, Any], size: tuple[floa
         parts.append(_part(c, c["id"], c.get("name") or "Handle", c.get("kind") or "handle", lo, hi, geometry="hardware", hardware=hw,
                            host=host["id"] if host else None, assembly=(host or {}).get("assembly") or (host or {}).get("mover_of"),
                            estimated=False))
-    # Inside the carcass: the space its assembled boards leave (not the doors' opening, which a plinth or a crown
-    # moves): above the base board, under the top board, between the sides, in front of the back. Dividers stand
-    # on the base and meet the top; shelves rest between the sides or a divider. Boards meet face to face (a joint),
-    # never through each other.
-    board = {p["kind"]: p for p in parts if p["kind"] in ("base_panel", "top_panel", "back_panel")}
-    iy0 = float(board["base_panel"]["hi"][1]) if "base_panel" in board else base_y + BOARD
-    iy1 = float(board["top_panel"]["lo"][1]) if "top_panel" in board else H - BOARD
-    iz0 = float(board["back_panel"]["hi"][2]) if "back_panel" in board else -D / 2 + BACK
-    walls = [ox0, ox1]
-    for c in kinds.get("divider", []):
+        outcome(c["id"], status, reason)
+
+    # ---- accessories in their compartments: hanging rails, lighting, legs ----
+    leaf_list = layout.leaves(tree)
+    for c in (c for c in physical if roles[c["id"]] == "hanging_rail"):
         r = rect(c)
         if not r:
+            outcome(c["id"], "unsupported", "its position is not visible in the photo")
             continue
-        x = float(np.clip((max(x_of(r[0]), ox0) + min(x_of(r[2]), ox1)) / 2, ox0 + BOARD / 2, ox1 - BOARD / 2))
-        parts.append(_part(c, c["id"], c.get("name") or c["id"], "divider", [x - BOARD / 2, iy0, iz0], [x + BOARD / 2, iy1, inner_front - 0.005], assembly="carcass"))
-        walls += [x - BOARD / 2, x + BOARD / 2]
-    walls.sort()
-    for c in kinds.get("shelf", []):
+        rx0, rx1, ry = x_of(r[0]), x_of(r[2]), y_of((r[1] + r[3]) / 2)
+
+        def fit(leaf):
+            (lx0, ly0, _), (lx1, ly1, _) = leaf["bounds"]["lo"], leaf["bounds"]["hi"]
+            inside = ly0 - tol_y / 2 <= ry <= ly1 + tol_y / 2
+            share = max(0.0, min(rx1, lx1) - max(rx0, lx0)) / max(rx1 - rx0, 1e-6)
+            return (inside, share + 0.25 * (abs(rx0 - lx0) <= tol_x) + 0.25 * (abs(rx1 - lx1) <= tol_x))
+
+        leaf = max(leaf_list, key=fit)
+        (lx0, ly0, _), (lx1, ly1, _) = leaf["bounds"]["lo"], leaf["bounds"]["hi"]
+        y = float(np.clip(ry, ly0 + 0.05, ly1 - RAIL_CUP - 0.01))
+        zc = (iz0 + iz1) / 2
+        parts.append(_part(c, c["id"], c.get("name") or "Hanging rail", "hanging_rail", [lx0, y - RAIL_CUP, zc - RAIL_CUP], [lx1, y + RAIL_CUP, zc + RAIL_CUP],
+                           geometry="rail", radius=RAIL_R, assembly="carcass", compartment=leaf["id"]))
+        matched = abs(rx0 - lx0) <= tol_x and abs(rx1 - lx1) <= tol_x
+        hidden = layout._occluded(layout.Board("r", "h", ry, rx0, rx1, 0, (0, 0, 0)), "b", occluders, tol_x) or \
+            layout._occluded(layout.Board("r", "h", ry, rx0, rx1, 0, (0, 0, 0)), "a", occluders, tol_x)
+        outcome(c["id"], "reconstructed" if matched else "approximate",
+                None if matched else "an end hidden behind a front: it runs to its compartment's side (inferred)" if hidden else "it runs between its compartment's sides",
+                compartment=leaf["id"])
+        leaf_of[c["id"]] = leaf
+    boards = solved["boards"]
+    for c in (c for c in physical if roles[c["id"]] == "led_strip"):
         r = rect(c)
         if not r:
+            outcome(c["id"], "unsupported", "its position is not visible in the photo")
             continue
-        mid = (x_of(r[0]) + x_of(r[2])) / 2
-        left = max([w for w in walls if w <= mid + 1e-9], default=ox0)  # the compartment the shelf sits in
-        right = min([w for w in walls if w >= mid - 1e-9 and w > left], default=ox1)
-        y = float(np.clip(y_of((r[1] + r[3]) / 2), iy0 + BOARD / 2, iy1 - BOARD / 2))
-        parts.append(_part(c, c["id"], c.get("name") or c["id"], "shelf", [left, y - BOARD / 2, iz0], [right, y + BOARD / 2, inner_front - 0.005], assembly="carcass"))
-    # anything else listed and physical (a mirror on its own, a fixed panel…) that has not been placed
+        x0m, x1m, y0m, y1m = x_of(r[0]), x_of(r[2]), y_of(r[3]), y_of(r[1])
+        glow = c.get("lightColor") or LED_COLOUR
+        if (y1m - y0m) >= (x1m - x0m):
+            # A vertical strip: along the front edge of the board it lights from (a divider or a side), in the gap
+            # between the boards and the fronts.
+            cx = (x0m + x1m) / 2
+            near = [b for b in boards if b.orient == "v" and min(b.b, y1m) - max(b.a, y0m) > 0]
+            if not near:
+                outcome(c["id"], "unsupported", "no board to mount it on")
+                continue
+            v = min(near, key=lambda b: abs(b.pos - cx))
+            ya, yb = max(y0m, v.a), min(y1m, v.b)
+            xc = v.pos if not v.wall else (v.hi + LED_W / 2 if v.id == "wall_left" else v.lo - LED_W / 2)
+            lo, hi = [xc - LED_W / 3, ya, iz1 + 0.0005], [xc + LED_W / 3, yb, iz1 + 0.0045]
+            on_board = v.part or v.id
+        else:
+            # A horizontal strip: under the front edge of the board above it (a shelf, the top).
+            cy = (y0m + y1m) / 2
+            above = [b for b in boards if b.orient == "h" and b.lo >= cy - 0.03 and min(b.b, x1m) - max(b.a, x0m) > 0 and b.id != "wall_base"]
+            if not above:
+                outcome(c["id"], "unsupported", "no board above it to mount it under")
+                continue
+            h = min(above, key=lambda b: b.lo - cy)
+            xa, xb = max(x0m, h.a), min(x1m, h.b)
+            if xb - xa >= 0.7 * (h.b - h.a):
+                xa, xb = h.a, h.b
+            lo, hi = [xa + 0.002, h.lo - LED_T, iz1 - 0.008 - LED_W], [xb - 0.002, h.lo, iz1 - 0.008]
+            on_board = h.part or h.id
+        if hi[0] - lo[0] < 0.004 or hi[1] - lo[1] < 0.004:
+            outcome(c["id"], "unsupported", "too short where it can be mounted")
+            continue
+        parts.append(_part(c, c["id"], c.get("name") or "LED strip", "led_strip", lo, hi, geometry="led", emissive=glow, assembly="carcass", mounted_on=on_board))
+        outcome(c["id"], "approximate", "integrated light strip on its board (wiring and power are not specified)")
+        leaf = layout.leaf_at(tree, (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2)
+        if leaf is not None:
+            leaf_of[c["id"]] = leaf
+    for c in legs:
+        r = rect(c)
+        cx = x_of((r[0] + r[2]) / 2)
+        s = float(np.clip((r[2] - r[0]) * W, 0.025, 0.08))
+        cx = float(np.clip(cx, -W / 2 + s / 2, W / 2 - s / 2))
+        round_ = bool(re.search(r"\b(round|turned|tapered|cylindr)", f"{_words(c)} {c.get('shape') or ''}".lower()))
+        geometry = "post_round" if round_ else "panel"
+        parts.append(_part(c, c["id"], c.get("name") or "Leg", "leg", [cx - s / 2, 0, front_z - s - 0.01], [cx + s / 2, legs_h, front_z - 0.01], geometry=geometry, assembly="carcass"))
+        parts.append(_part(None, f"{c['id']}_back", f"{c.get('name') or 'Leg'} (back)", "leg", [cx - s / 2, 0, -D / 2 + 0.01], [cx + s / 2, legs_h, -D / 2 + 0.01 + s],
+                           geometry=geometry, assembly="carcass", estimated=True, material_from=c["id"]))
+        outcome(c["id"], "reconstructed", "the carcass stands on it; its pair at the back is inferred")
+
+    # ---- anything else listed and physical that has not been placed ----
     done = {p["id"] for p in parts}
     for c in physical:
-        if c["id"] in done or c.get("kind") in CARCASS_KINDS | HARDWARE | INSIDE_KINDS or (c.get("assembly") in logical and c.get("kind") in ("door_frame", "mirror", "glass")):
+        if c["id"] in done or c["id"] in outcomes or c.get("kind") in CARCASS_KINDS | HARDWARE | INSIDE_KINDS or (c.get("assembly") in logical and c.get("kind") in ("door_frame", "mirror", "glass")):
             continue
         r = rect(c)
         if r and c.get("kind") not in FRONT_KINDS:
-            notes.append(f"{c.get('name')}: not placed (its role in the structure is unclear).")
-    return {"parts": parts, "assemblies": [{"id": "carcass", "name": "Carcass", "kind": "carcass"}, *assemblies], "notes": notes, "frontPlane": quad}
+            role = roles.get(c["id"])
+            why = "brackets are part of the rail they carry" if role == "bracket" else "its role in the structure is unclear"
+            notes.append(f"{c.get('name')}: not placed ({why}).")
+            outcome(c["id"], "unsupported", why)
+    for p in parts:
+        if p["kind"] in CARCASS_KINDS and p.get("spec") and p["spec"].get("id") not in outcomes:
+            outcome(p["spec"]["id"], "inferred" if p["estimated"] else "reconstructed")
+    roles_of = {p["id"]: ("hanging_rail" if p["kind"] == "hanging_rail" else p["kind"]) for p in parts}
+    for pid, leaf in leaf_of.items():
+        leaf["contents"].append(pid)
+    covered: dict[str, list[str]] = {}
+    for leaf in leaf_list:
+        (lx0, ly0, _), (lx1, ly1, _) = leaf["bounds"]["lo"], leaf["bounds"]["hi"]
+        area = max((lx1 - lx0) * (ly1 - ly0), 1e-9)
+        for cid, (lo, hi) in placed.items():
+            if (by_id.get(cid) or {}).get("kind") in ("door", "sliding_door"):
+                share = max(0.0, min(hi[0], lx1) - max(lo[0], lx0)) * max(0.0, min(hi[1], ly1) - max(lo[1], ly0)) / area
+                if share >= 0.5:
+                    covered.setdefault(leaf["id"], []).append(cid)
+    layout.classify(tree, roles_of, covered)
+    return {"parts": parts, "assemblies": [{"id": "carcass", "name": "Carcass", "kind": "carcass"}, *assemblies], "notes": notes, "frontPlane": quad,
+            "layout": {"version": 1, "boards": [b.record() for b in boards], "relations": solved["relations"], "compartments": tree,
+                       "tolerance": solved["tolerance"], "tracks": {"count": n_tracks, "doors": tracks}},
+            "outcomes": outcomes}
 
 
 # Depth by role for pieces that are not a carcass (tables, beds, chairs…).
