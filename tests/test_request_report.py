@@ -407,11 +407,64 @@ def test_a_picture_on_a_part_is_its_finish():
     assert "#ffffff" not in (mats[0].get("detail") or "")
 
 
-def test_unknown_materials_are_said_to_be_unspecified():
+def test_a_chosen_colour_without_a_board_is_the_finish():
+    rows = [{"ref": "P1", "ids": ["a"], "kind": "assembly"}]
+    mats, of = wo.materials_of({"materials": [{"part_id": "a", "color": "#808080"}]}, rows, {}, "ar", {})
+    assert len(mats) == 1 and mats[0]["name"] == "لون التشطيب" and "#808080" in mats[0]["detail"]
+    assert of == {"P1": "M1"}
+
+
+def test_a_colour_without_a_board_is_the_finish_not_an_empty_card():
     rows = [{"ref": "P1", "ids": ["a"], "kind": "board"}, {"ref": "P2", "ids": ["b"], "kind": "board"}]
     mats, of = wo.materials_of({}, rows, {"a": "#808080", "b": "#808080"}, "ar", {})
-    assert len(mats) == 1 and mats[0]["name"] == "نوع الخامة غير محدد" and "#808080" in mats[0]["detail"]
+    assert len(mats) == 1 and mats[0]["name"] == "لون التشطيب" and "#808080" in mats[0]["detail"]
+    assert "غير محدد" not in mats[0]["name"]
     assert of == {"P1": "M1", "P2": "M1"}
+
+
+def test_nothing_known_is_not_a_material_card():
+    rows = [{"ref": "P1", "ids": ["a"], "kind": "assembly", "envelope": True}]
+    mats, of = wo.materials_of({}, rows, {}, "ar", {})
+    assert mats == [] and of == {}
+
+
+def test_a_pasted_picture_is_a_surface_pattern_not_the_board():
+    design = {"materials": [{"part_id": "a", "mapUrl": "https://files.example/crest.png"}]}
+    mats, _ = wo.materials_of(design, [{"ref": "P1", "ids": ["a"], "kind": "board"}], {}, "ar", {})
+    assert mats[0]["name"] == "نقشة السطح" and mats[0]["texture"].endswith("crest.png")
+    assert "غير محدد" not in mats[0]["name"]
+
+
+def test_centimetres_stored_as_metres_are_converted_once():
+    assert wo.metres_of(1.9) == 1.9
+    assert wo.metres_of(190) == 1.9
+    assert wo.centimetres({"width": 190, "height": 0.7, "depth": 0.6}) == {"width": 190, "height": 70, "depth": 60}
+
+
+def test_an_assembly_is_a_reportable_component():
+    row = {"ref": "P1", "kind": "assembly", "envelope": True, "group": "structure", "dims": {"width": 190, "height": 4, "depth": 70}}
+    assert wo.manufacturing_rows([row, {"ref": "P2", "kind": "hardware", "group": "fittings"}]) == [row]
+
+
+def test_a_long_name_and_the_overall_size_occupy_different_parts_of_the_header():
+    task, cap = load("chair")
+    task = copy.deepcopy(task)
+    task["title"] = "طاولة سفرة باسم طويل جداً لا يجوز أن يغطي المقاس"
+    task["spec"]["design"]["dimensions"] = {"width": 190.0, "height": 70.0, "depth": 60.0}
+    images, views = {}, []
+    for v in cap["views"]:
+        url = f"https://files/{v['key']}.png"
+        images[url] = base64.b64decode(v["image"])
+        views.append({**{k: v[k] for k in ("key", "width", "height", "camera", "title", "technical", "dims")}, "url": url})
+    task["spec"]["design"]["views"] = {"version": 11, "overall": {"width": 19000, "height": 7000, "depth": 6000}, "work_order": {"complexity": cap["complexity"], "views": views, "schedule": cap["schedule"]}}
+    for lang in ("ar", "en"):
+        _, report = wo.build(task, lang, views=views, images=images, appearance=base64.b64decode(cap["appearance"]), customer="Alaa")
+        text = " ".join(report["texts"])
+        assert ("العرض: 190 سم" in text) or ("Width: 190 cm" in text)
+        assert "19000" not in text and "19,000" not in text
+        stack, panel, badge = report["header"]["stack"], report["header"]["panel"], report["header"]["badge"]
+        assert stack[0] + stack[2] <= panel[0] + 0.5 or panel[0] + panel[2] <= stack[0] + 0.5
+        assert badge[0] + badge[2] <= panel[0] + 0.5 or panel[0] + panel[2] <= badge[0] + 0.5
 
 
 def test_customer_choices_win_and_board_differs_from_finish():
