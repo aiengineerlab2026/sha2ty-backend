@@ -85,6 +85,10 @@ class MaterialEdit(BaseModel):
     fit: Literal["tile", "stretch"] | None = None
     mapping: Literal["uv", "box"] | None = None
     normalUrl: str | None = Field(default=None, max_length=2000)
+    # A roughness map for the pattern (glTF: green channel), made with it by the texture extraction.
+    roughnessUrl: str | None = Field(default=None, max_length=2000)
+    # The image already tiles (extracted, api/textures.py): used as it is, no seam repair in the editor.
+    seamless: bool | None = None
     material: PartMaterial | None = None
 
     @field_validator("color")

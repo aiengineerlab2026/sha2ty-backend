@@ -88,11 +88,13 @@ BUILT_IN_TEXTURE = re.compile(r"/woods/[a-z0-9_-]+\.(?:jpg|png|webp)")
 def check_textures(edits: ItemEdits) -> None:
     """Texture images: any file in the platform's storage (the user's uploads or a vendor's texture library), or one
     of the site's built-in wood textures. Browser-only blob: URLs would not survive a reload, so they are refused."""
+    prefixes = file_prefixes(get_settings())
     for part, edit in edits.material_edits.items():
-        if edit.mapUrl is None or BUILT_IN_TEXTURE.fullmatch(edit.mapUrl):
-            continue
-        if not edit.mapUrl.startswith(file_prefixes(get_settings())) or ".." in edit.mapUrl:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"The texture of part {part!r} must be uploaded first.")
+        for url in (edit.mapUrl, edit.normalUrl, edit.roughnessUrl):
+            if url is None or BUILT_IN_TEXTURE.fullmatch(url):
+                continue
+            if not url.startswith(prefixes) or ".." in url:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"The texture of part {part!r} must be uploaded first.")
 
 
 def validated(data: dict[str, Any]) -> dict[str, Any]:
