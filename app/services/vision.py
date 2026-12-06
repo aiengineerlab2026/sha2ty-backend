@@ -250,7 +250,9 @@ async def cache_get(settings: Settings, db: httpx.AsyncClient | None, key: str, 
         return None
     if response.status_code >= 400:
         logger.warning("Cache %s unreadable (%s). Run supabase/%s.sql.", table, response.status_code, table)
-    return rows[0]["result"] if rows else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None  # no row, or not the table's answer: no cache hit
+    return rows[0].get("result")
 
 
 async def cache_put(settings: Settings, db: httpx.AsyncClient | None, key: str, kind: str, model: str, result: dict, table: str = "vision_cache") -> None:

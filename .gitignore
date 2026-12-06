@@ -9,3 +9,4 @@ backups/
 
 # macOS folder settings
 .DS_Store
+tests/output/textures/

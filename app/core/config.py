@@ -85,6 +85,11 @@ class Settings(BaseSettings):
     # gemini-* → Google Gemini (GEMINI_API_KEY), otherwise OpenAI Responses (OPENAI_API_KEY).
     plan_vision_model: str = "gemini-3.1-pro-preview"
     gemini_api_key: SecretStr = SecretStr("")
+    # Texture Studio "AI extraction" (services/texture/ai.py), only when a person picks it: the vision model that reads
+    # the material photo ("" = the admin's vision model) and the model that may redraw it when OpenCV cannot recover
+    # the texture ("" = the same model; gemini-*-image models draw with Gemini, the others with OpenAI's image tool).
+    texture_ai_model: str = ""
+    texture_ai_image_model: str = ""
     openai_plan_timeout_seconds: float = 240.0  # GPT-6 Astra can take 1–2 minutes on a full plan
     # Floor plans: the same upload reuses its vision answer and its finished 3D plan (model_cache);
     # off = every upload is read and converted again. Vendor photos are always cached.
