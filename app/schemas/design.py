@@ -83,7 +83,9 @@ class MaterialEdit(BaseModel):
     tile: float | None = Field(default=None, gt=0, le=50)
     # An uploaded image: "tile" repeats it, "stretch" covers each face once. Absent on a library fabric or wood.
     fit: Literal["tile", "stretch"] | None = None
-    mapping: Literal["uv", "box"] | None = None
+    mapping: Literal["uv", "box", "upholstery", "cylinder"] | None = None
+    # The person's choice of how the pattern is mapped ("auto": from the part's shape).
+    projection: Literal["auto", "uv", "box", "upholstery", "cylinder"] | None = None
     normalUrl: str | None = Field(default=None, max_length=2000)
     # A roughness map for the pattern (glTF: green channel), made with it by the texture extraction.
     roughnessUrl: str | None = Field(default=None, max_length=2000)
