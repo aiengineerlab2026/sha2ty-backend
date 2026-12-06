@@ -89,6 +89,14 @@ class MaterialEdit(BaseModel):
     roughnessUrl: str | None = Field(default=None, max_length=2000)
     # The image already tiles (extracted, api/textures.py): used as it is, no seam repair in the editor.
     seamless: bool | None = None
+    # A single image: "cover" fills each face (cut at the longer side), "contain" shows all of it (the rest plain).
+    placement: Literal["cover", "contain"] | None = None
+    # Where the picture came from: extracted from a photo, redrawn by an AI image model (an approximation), or the
+    # uploaded image as it is.
+    origin: Literal["extracted", "ai", "original"] | None = None
+    # A repeating pattern on the part's main face: "real" physical size, or "complete" whole repeats; and its anchor.
+    tiling: Literal["real", "complete"] | None = None
+    align: Literal["start", "center", "end"] | None = None
     material: PartMaterial | None = None
 
     @field_validator("color")

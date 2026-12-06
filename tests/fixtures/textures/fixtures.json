@@ -1,0 +1,347 @@
+[
+ {
+  "id": "stripes_user",
+  "file": "stripes_user.jpg",
+  "mode": "tile",
+  "kinds": [
+   "stripes"
+  ],
+  "quad": [
+   [
+    0.0286,
+    0.0735
+   ],
+   [
+    0.8607,
+    0.0177
+   ],
+   [
+    0.9661,
+    0.9197
+   ],
+   [
+    0.1339,
+    0.9755
+   ]
+  ],
+  "note": "The customer's photo (cut from their screenshot, corner overlay painted out): vertical stripes over a bulge, side shadows.",
+  "license": "Supplied by the project owner for testing",
+  "author": "",
+  "source": "",
+  "expect": "accept"
+ },
+ {
+  "id": "stripes_settee_side",
+  "file": "stripes_settee_side.jpg",
+  "mode": "tile",
+  "kinds": [
+   "stripes"
+  ],
+  "quad": [
+   [
+    0.1237,
+    0.4414
+   ],
+   [
+    0.4193,
+    0.4414
+   ],
+   [
+    0.4193,
+    0.6982
+   ],
+   [
+    0.1927,
+    0.6738
+   ]
+  ],
+  "note": "Ticking on a settee's curved side panel.",
+  "license": "CC BY 2.0",
+  "author": "frenchfinds.co.uk",
+  "source": "https://commons.wikimedia.org/wiki/File:Settee_ticking_fabric_upholstery.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "stripes_settee_back",
+  "file": "stripes_settee_back.jpg",
+  "mode": "tile",
+  "kinds": [
+   "stripes",
+   "lattice",
+   "directional"
+  ],
+  "quad": [
+   [
+    0.0977,
+    0.21
+   ],
+   [
+    0.5013,
+    0.249
+   ],
+   [
+    0.5729,
+    0.376
+   ],
+   [
+    0.1198,
+    0.3594
+   ]
+  ],
+  "note": "Stripes converging over a concave back: a stress case.",
+  "license": "CC BY 2.0",
+  "author": "frenchfinds.co.uk",
+  "source": "https://commons.wikimedia.org/wiki/File:Settee_ticking_fabric_upholstery.jpg",
+  "expect": "any"
+ },
+ {
+  "id": "check_madras",
+  "file": "check_madras.jpg",
+  "mode": "tile",
+  "kinds": [
+   "lattice"
+  ],
+  "quad": [
+   [
+    0.2839,
+    0.018
+   ],
+   [
+    0.6708,
+    0.018
+   ],
+   [
+    0.6948,
+    0.9742
+   ],
+   [
+    0.2297,
+    0.9742
+   ]
+  ],
+  "note": "Folded madras check, wavy rows.",
+  "license": "CC0",
+  "author": "Shweta Venkateswaran",
+  "source": "https://commons.wikimedia.org/wiki/File:Colourful_Madras_Checks_Fabric_2.jpg",
+  "expect": "block"
+ },
+ {
+  "id": "check_glen",
+  "file": "check_glen.jpg",
+  "mode": "tile",
+  "kinds": [
+   "lattice",
+   "stripes"
+  ],
+  "quad": null,
+  "note": "Glen check: a large repeat, about two across the photo.",
+  "license": "CC BY-SA 3.0",
+  "author": "Garik 11",
+  "source": "https://commons.wikimedia.org/wiki/File:Glen_Plaid_aka_Prince_of_Wales_check_pattern.JPG",
+  "expect": "any"
+ },
+ {
+  "id": "lattice_quatrefoil",
+  "file": "lattice_quatrefoil.jpg",
+  "mode": "tile",
+  "kinds": [
+   "lattice",
+   "irregular"
+  ],
+  "quad": [
+   [
+    0.3,
+    0.2479
+   ],
+   [
+    0.7,
+    0.2479
+   ],
+   [
+    0.7,
+    0.549
+   ],
+   [
+    0.3,
+    0.549
+   ]
+  ],
+  "note": "Jacquard draped over a sphere (a render, not a photo): curved 2D pattern.",
+  "license": "CC0",
+  "author": "Rico Cilliers (Processing)\ncolormass (Photography)",
+  "source": "https://commons.wikimedia.org/wiki/File:Quatrefoil_jacquard_fabric_(Rico_Cilliers_and_colormass_via_Poly_Haven).png",
+  "expect": "block"
+ },
+ {
+  "id": "floral_fragment",
+  "file": "floral_fragment.jpg",
+  "mode": "tile",
+  "kinds": [
+   "lattice",
+   "irregular",
+   "directional"
+  ],
+  "quad": null,
+  "note": "Floral textile fragment on a grey background.",
+  "license": "Public domain",
+  "author": "\nUnknown artistUnknown artist",
+  "source": "https://commons.wikimedia.org/wiki/File:Chef_De_Piece_(France),_1787%E2%80%9390_(CH_18649463).jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "ogee_fragment",
+  "file": "ogee_fragment.jpg",
+  "mode": "tile",
+  "kinds": [
+   "lattice",
+   "irregular",
+   "directional"
+  ],
+  "quad": null,
+  "note": "Worn ogee-pattern fragment on a grey background.",
+  "license": "Public domain",
+  "author": "\nUnknown artistUnknown artist",
+  "source": "https://commons.wikimedia.org/wiki/File:Fragment_(USA),_late_19th_century_(CH_18466373).jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "leather_plain",
+  "file": "leather_plain.jpg",
+  "mode": "tile",
+  "kinds": [
+   "uniform",
+   "irregular"
+  ],
+  "quad": null,
+  "note": "Leather filling the frame.",
+  "license": "Public domain",
+  "author": "Gaz Davidson (user:bitplane)",
+  "source": "https://commons.wikimedia.org/wiki/File:LeatherTexture.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "leather_hanging",
+  "file": "leather_hanging.jpg",
+  "mode": "tile",
+  "kinds": [
+   "uniform",
+   "irregular",
+   "directional"
+  ],
+  "quad": [
+   [
+    0.2083,
+    0.0278
+   ],
+   [
+    0.9792,
+    0.0278
+   ],
+   [
+    0.9792,
+    0.5694
+   ],
+   [
+    0.25,
+    0.6389
+   ]
+  ],
+  "note": "Leather hide hanging in a shop, soft folds.",
+  "license": "Public domain",
+  "author": "Gregory Schick aka leadgolem",
+  "source": "https://commons.wikimedia.org/wiki/File:Leather_brown.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "leather_jacket_folds",
+  "file": "leather_jacket_folds.jpg",
+  "mode": "tile",
+  "kinds": [
+   "uniform",
+   "irregular",
+   "directional",
+   "lattice",
+   "stripes"
+  ],
+  "quad": null,
+  "note": "Crumpled leather with glare: should not pass.",
+  "license": "CC0",
+  "author": "W.carter",
+  "source": "https://commons.wikimedia.org/wiki/File:Black_worn_leather_jacket_detail_1.jpg",
+  "expect": "block"
+ },
+ {
+  "id": "wood_pine",
+  "file": "wood_pine.jpg",
+  "mode": "tile",
+  "kinds": [
+   "directional",
+   "irregular"
+  ],
+  "quad": null,
+  "note": "Pine grain.",
+  "license": "CC0",
+  "author": "Kurt Kaiser",
+  "source": "https://commons.wikimedia.org/wiki/File:Pressed_pine_wood_grain_and_texture_close_up.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "wood_plywood_knots",
+  "file": "wood_plywood_knots.jpg",
+  "mode": "tile",
+  "kinds": [
+   "directional",
+   "irregular",
+   "uniform"
+  ],
+  "quad": null,
+  "note": "Light plywood with a row of knots.",
+  "license": "CC0",
+  "author": "Kurt Kaiser",
+  "source": "https://commons.wikimedia.org/wiki/File:Wood_texture,_light.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "marble_kymi",
+  "file": "marble_kymi.jpg",
+  "mode": "tile",
+  "kinds": [
+   "irregular",
+   "uniform",
+   "directional"
+  ],
+  "quad": null,
+  "note": "Raw marble.",
+  "license": "CC0",
+  "author": "Jebulon",
+  "source": "https://commons.wikimedia.org/wiki/File:Marble_Kymi_Euboea_Greece.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "marble_top",
+  "file": "marble_top.jpg",
+  "mode": "tile",
+  "kinds": [
+   "irregular",
+   "directional"
+  ],
+  "quad": null,
+  "note": "Polished marble top with diagonal veins.",
+  "license": "CC0",
+  "author": "Ambadyanands",
+  "source": "https://commons.wikimedia.org/wiki/File:Marble_Top.jpg",
+  "expect": "accept"
+ },
+ {
+  "id": "print_panel",
+  "file": "print_panel.jpg",
+  "mode": "single",
+  "kinds": [],
+  "quad": null,
+  "note": "Decorative printed panel with a mount: single image.",
+  "license": "Public domain",
+  "author": "\nUnknown artistUnknown artist",
+  "source": "https://commons.wikimedia.org/wiki/File:Print,_Mobelbezug_Arachne_(Arachne_Upholstery_Fabric),_plate_18,_in_Die_Quelle-_Fl%C3%A4chen_Schmuck_(The_Source-_Ornament_for_Flat_Surfaces),_1901_(CH_18670493).jpg",
+  "expect": "accept"
+ }
+]
