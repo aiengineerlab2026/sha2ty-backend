@@ -20,6 +20,7 @@ from app.api.match import router as match_router
 from app.api.plans import router as plans_router
 from app.api.sb_proxy import router as sb_router
 from app.api.session import SessionCookies, router as session_router
+from app.api.textures import router as textures_router
 from app.api.vendor import router as vendor_router
 from app.services.cdn import CdnError
 from app import handlers  # noqa: F401  subscribes the event handlers
@@ -115,6 +116,7 @@ app.include_router(marketplace_router)
 app.include_router(proposals_router)
 app.include_router(realistic_router)
 app.include_router(reports_router)
+app.include_router(textures_router)
 
 
 @app.get("/api/health", response_model=HealthResponse, tags=["health"])
