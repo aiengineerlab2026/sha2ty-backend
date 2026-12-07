@@ -22,6 +22,24 @@ python scripts/apply_schema.py
 
 Or paste `supabase/schema.sql` into the Supabase SQL editor.
 
+### Implementation workflow (after a bid is accepted)
+
+Run `supabase/implementation.sql` after `tasks.sql`, `marketplace.sql` and `bid_terms.sql` (safe to run again; it
+records `implementation_v1` in `schema_versions`). It adds vendor payment methods, structured bid terms, the agreement
+frozen at acceptance, the four milestones, payment evidence, complaints, notifications and an append-only history.
+Requests accepted before it keep their old two-step flow; no agreement is invented for them.
+
+Payment receipts and other evidence are private: set `R2_PRIVATE_BUCKET` to a bucket with no public URL. Without it
+they go to the main bucket under `private/`, which is allowed only while `CDN_PUBLIC_URL` is empty (uploads are
+refused otherwise). They are served only through signed links valid for `PRIVATE_LINK_MINUTES` (default 15).
+
+The workflow's database tests run against a throwaway Postgres:
+
+```bash
+docker run -d --name sha2ty-pgtest -e POSTGRES_PASSWORD=test -p 54329:5432 postgres:15-alpine
+pytest tests/test_implementation_db.py tests/test_implementation_api.py   # TEST_DATABASE_URL to use another server
+```
+
 ## Run
 
 ```bash

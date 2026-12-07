@@ -133,6 +133,11 @@ class Settings(BaseSettings):
     # written into every saved URL by a server deployed without this setting. Set it in production to pin the domain.
     api_public_url: str = ""
     cdn_public_url: str = ""
+    # Private files (payment receipts, implementation evidence, complaint attachments): never served by /api/files,
+    # only through short-lived signed links checked against the request's parties. A bucket of their own; empty: the
+    # main bucket under private/, which is safe only while that bucket has no public URL (cdn_public_url empty).
+    r2_private_bucket: str = ""
+    private_link_minutes: int = 15
 
     cors_origins: list[str] = []
     # Local development, also over the LAN (the mobile app's web view). Production: set CORS_ORIGINS to the site.

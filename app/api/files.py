@@ -19,7 +19,9 @@ router = APIRouter(prefix="/api/files", tags=["files"])
 
 @router.get("/{key:path}")
 async def read(key: str, request: Request):
-    if ".." in key:
+    # Private files (receipts, evidence) are never public, whatever bucket they are in: signed links only
+    # (api/implementation.py).
+    if ".." in key or key.lstrip("/").startswith("private/"):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
     try:
         obj = await run_in_threadpool(request.app.state.cdn.get, key)
@@ -34,7 +36,7 @@ async def read(key: str, request: Request):
 async def upload(user_id: User, request: Request, file: Annotated[UploadFile, File()], folder: Annotated[str, Form()] = "uploads") -> dict[str, str]:
     """Stores the file at <user id>/<folder>/<random>.<ext> and returns its public URL."""
     folder = folder.strip("/")
-    if ".." in folder or not folder:
+    if ".." in folder or not folder or folder.startswith("private"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Invalid folder.")
     data = await file.read()
     ext = (file.filename or "").rsplit(".", 1)[-1].lower() if "." in (file.filename or "") else "bin"

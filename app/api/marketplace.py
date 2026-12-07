@@ -518,7 +518,8 @@ async def create_custom_request(body: CustomRequestBody, request: Request, user_
 
 @router.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def cancel_request(task_id: UUID, request: Request, user_id: User) -> None:
-    """The customer deletes their own request, whatever its state: the row is removed from the database and its bids,
+    """The customer deletes their own request until a bid is accepted with an agreement (supabase/implementation.sql
+    keeps those, with their evidence): the row is removed from the database and its bids,
     chat, proposals and review go with it (the tables' ON DELETE CASCADE), so it is gone from every list, the
     vendors' included. Their requests cancelled before are cleared too. (Admins: DELETE /api/admin/tasks/{id}.)"""
     settings = get_settings()
@@ -528,9 +529,12 @@ async def cancel_request(task_id: UUID, request: Request, user_id: User) -> None
     try:
         # One statement checks the owner and the status and deletes: nothing slips in between.
         response = await client.delete(f"{base}?id=eq.{task_id}&customer_id=eq.{user_id}", headers=headers)
-        await client.delete(f"{base}?customer_id=eq.{user_id}&status=eq.cancelled", headers=headers)
+        # Older cancelled requests go too, except accepted ones (their agreement and evidence are kept).
+        await client.delete(f"{base}?customer_id=eq.{user_id}&status=eq.cancelled&awarded_bid_id=is.null", headers=headers)
     except httpx.HTTPError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not cancel the request.") from exc
+    if response.status_code == 403:  # supabase/implementation.sql task_keep_accepted
+        raise HTTPException(status.HTTP_409_CONFLICT, "Accepted requests cannot be deleted. Raise a complaint if the work must stop.")
     if response.status_code >= 400:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not cancel the request.")
     if not response.json():

@@ -165,7 +165,7 @@ async def _user(settings, client: httpx.AsyncClient, user_id: str | None) -> dic
 
 @router.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)])
 async def delete_task(task_id: UUID, request: Request) -> None:
-    """Admins delete any request, whatever its state or owner: the row goes from the database, with its bids, chat,
+    """Admins delete any request without an accepted agreement (those are cancelled through the workflow): the row goes from the database, with its bids, chat,
     proposals and review (ON DELETE CASCADE in tasks.sql, marketplace.sql, proposals.sql)."""
     settings = get_settings()
     client: httpx.AsyncClient = request.app.state.auth_http
@@ -176,6 +176,8 @@ async def delete_task(task_id: UUID, request: Request) -> None:
         )
     except httpx.HTTPError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the request.") from exc
+    if response.status_code == 403:  # supabase/implementation.sql task_keep_accepted
+        raise HTTPException(status.HTTP_409_CONFLICT, "Accepted requests are kept with their agreement and evidence. Cancel the agreement instead.")
     if response.status_code >= 400:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the request.")
     if not response.json():

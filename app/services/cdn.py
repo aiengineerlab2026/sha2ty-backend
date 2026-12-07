@@ -82,6 +82,34 @@ class Cdn:
             raise CdnError(f"Could not upload to CDN: {exc}") from exc
         return self.public_url(key)
 
+    @property
+    def private_bucket(self) -> str | None:
+        """Where private files go: their own bucket, or this one when it has no public URL (keys under private/).
+        None: no safe place (a public bucket and no private one configured)."""
+        if self.settings.r2_private_bucket:
+            return self.settings.r2_private_bucket
+        return None if self.settings.cdn_public_url else self.bucket
+
+    def put_private(self, key: str, data: bytes, content_type: str) -> None:
+        bucket = self.private_bucket
+        if not bucket:
+            raise CdnError("Private storage is not configured (set R2_PRIVATE_BUCKET).", 503)
+        try:
+            self._client.upload_fileobj(io.BytesIO(data), bucket, key, ExtraArgs={"ContentType": content_type}, Config=UPLOAD)
+        except (BotoCoreError, ClientError, S3UploadFailedError) as exc:
+            raise CdnError(f"Could not store the file: {exc}") from exc
+
+    def get_private(self, key: str) -> dict:
+        bucket = self.private_bucket
+        if not bucket:
+            raise CdnError("Private storage is not configured (set R2_PRIVATE_BUCKET).", 503)
+        try:
+            return self._client.get_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            raise CdnError("Not found.", 404) from exc
+        except BotoCoreError as exc:
+            raise CdnError(f"Could not read the file: {exc}") from exc
+
     def delete(self, key: str) -> None:
         try:
             self._client.delete_object(Bucket=self.bucket, Key=key)

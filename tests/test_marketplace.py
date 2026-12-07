@@ -28,8 +28,13 @@ class Fake(FakeSupabase):
     def __call__(self, request: httpx.Request) -> httpx.Response:
         params = dict(request.url.params)
         if request.method == "DELETE" and request.url.path.endswith("/freelance_tasks"):
+            def match(r, k, v):
+                if v == "is.null":
+                    return r.get(k) is None
+                return str(r.get(k)) in (v[4:-1].split(",") if v.startswith("in.(") else [v.removeprefix("eq.")])
+
             def keep(r):
-                return not all(str(r.get(k)) in (v[4:-1].split(",") if v.startswith("in.(") else [v.removeprefix("eq.")]) for k, v in params.items())
+                return not all(match(r, k, v) for k, v in params.items())
             gone = [r for r in self.tables["freelance_tasks"] if not keep(r)]
             self.tables["freelance_tasks"] = [r for r in self.tables["freelance_tasks"] if keep(r)]
             return httpx.Response(200, json=gone)

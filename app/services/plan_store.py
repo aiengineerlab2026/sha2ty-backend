@@ -97,6 +97,7 @@ class PlanStore:
                     # The open state of a wardrobe with two (supabase/model_states.sql); the row is the closed one.
                     "open_glb_url": ((row.get("states") or {}).get("open") or {}).get("glb_url"),
                     "thumbnail": row.get("thumbnail_url") or (variants[0]["image_url"] if variants else None) or row.get("source_image_url"),  # the saved 3D model first
+                    "render_url": row.get("thumbnail_url"),  # the 3D model's own render (no room around it), when saved
                     "company_id": company_id,
                     "company": groups[company_id]["name"],
                     "company_logo": groups[company_id]["logo_url"],
