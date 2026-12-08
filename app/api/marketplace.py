@@ -8,6 +8,8 @@ a bid and status changes go through the database functions in tasks.sql.
 
 from __future__ import annotations
 
+import re
+
 from datetime import date
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -238,6 +240,62 @@ class RequestBody(BaseModel):
     views: DesignViews | None = None
 
 
+FONT_LABELS = {"alexandria": "Alexandria", "jakarta": "Plus Jakarta Sans", "serif": "Serif", "naskh": "Noto Naskh Arabic"}
+_RTL = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
+
+
+def text_direction(text: str) -> str:
+    """Right to left when its first letter is Arabic (frontend/lib/designs/text.ts textDirection)."""
+    for ch in text:
+        if _RTL.match(ch):
+            return "rtl"
+        if ch.isalpha():
+            return "ltr"
+    return "ltr"
+
+
+def personalisation(item: dict[str, Any], names: dict[str, str], removed: set[str]) -> dict[str, Any] | None:
+    """The personalised text, the light and a template lamp's settings, as the vendor makes them (frozen with the
+    request). Texts on removed parts are left out. An incision says whether the cut was made in the 3D file or is only
+    a preview; a lamp's electrics are always the vendor's to confirm."""
+    mm = lambda v: None if v is None else round(v * 1000, 1)  # noqa: E731
+    finishes = {"match": "Same wood as the part", "walnut": "Walnut stain", "oak": "Natural oak", "ebony": "Dark ebony", "white": "White paint", "gold": "Gold leaf"}
+    texts = []
+    for e in item.get("text_elements") or []:
+        if e.get("target") in removed or e.get("target") not in names:
+            continue
+        placement = e.get("placement") or {}
+        texts.append({
+            "text": e["text"],
+            "direction": text_direction(e["text"]),
+            "font": FONT_LABELS.get(e.get("font", ""), e.get("font")),
+            "orientation": e.get("orientation", "horizontal"),
+            "align": e.get("align", "center"),
+            "style": e["style"],
+            "part_id": e["target"],
+            "part": names.get(e["target"], e["target"]),
+            "letter_height_mm": mm(e["size"]),
+            "width_mm": mm(e.get("width")),
+            "height_mm": mm(e.get("height")),
+            # Raised and carved: how far it stands out; incised: how deep it is cut.
+            "depth_mm": mm(e["depth"]),
+            "finish": finishes.get(e.get("finish", "match"), e.get("finish")),
+            "from_left_mm": mm(placement.get("from_left")),
+            "from_bottom_mm": mm(placement.get("from_bottom")),
+            "thickness_mm": mm(placement.get("thickness")),
+            "rotation": e.get("rotation", 0),
+            "incision": e.get("incision"),
+            # Placement on the part (its own space, metres), for the vendor's drawing.
+            "position": e["position"],
+            "normal": e["normal"],
+        })
+    lighting = item.get("lighting")
+    lamp = item.get("lamp")
+    if not texts and not lighting and not lamp:
+        return None
+    return {"texts": texts, "lighting": lighting, "lamp": lamp, "electrics_confirmed_by_vendor": bool(lamp)}
+
+
 def spec_from_version(design: dict[str, Any], version: dict[str, Any], part_ids: list[str] | None = None) -> dict[str, Any]:
     """What vendors see and bid on: the model as this version has it, and which of its parts to make."""
     item = (version.get("data") or {}).get("item") or {}
@@ -299,6 +357,7 @@ def spec_from_version(design: dict[str, Any], version: dict[str, Any], part_ids:
             },
             "materials": materials,
             "materials_total": materials_total,
+            **({"personalisation": extra} if (extra := personalisation(item, names, removed)) else {}),
         }
     }
 
@@ -449,7 +508,7 @@ async def replace_task_views(task_id: UUID, views: DesignViews, request: Request
     return {"updated": 1}
 
 
-FURNITURE_KINDS = ("chairs", "sofas", "beds", "tables", "storage", "doors", "other")
+FURNITURE_KINDS = ("chairs", "sofas", "beds", "tables", "storage", "doors", "lighting", "other")
 
 
 class Size(BaseModel):

@@ -545,3 +545,30 @@ def test_customer_choices_win_and_board_differs_from_finish():
 def test_columns_balance_and_short_schedules_stay_one_table():
     assert [len(c) for c in wo._columns(list(range(13)))] == [7, 6]
     assert [len(c) for c in wo._columns(list(range(5)))] == [5]
+
+
+@pytest.mark.parametrize("lang", ["ar", "en"])
+def test_personalised_text_and_lighting_get_their_own_page_with_the_exact_text(lang):
+    task, cap = load("chair")
+    personal = {
+        "texts": [
+            {"text": "مُحَمَّد", "direction": "rtl", "font": "Noto Naskh Arabic", "orientation": "vertical", "align": "center", "style": "incised", "part": "Back", "part_id": "back",
+             "letter_height_mm": 40, "width_mm": 32, "height_mm": 150, "depth_mm": 2.0, "finish": "Same wood as the part", "from_left_mm": 200, "from_bottom_mm": 450,
+             "thickness_mm": 18, "rotation": 0, "incision": "visual", "position": [0, 0.5, 0.02], "normal": [0, 0, 1]},
+            {"text": "Sara", "direction": "ltr", "font": "Alexandria", "orientation": "horizontal", "align": "start", "style": "carved", "part": "Seat", "part_id": "seat",
+             "letter_height_mm": 50, "width_mm": 120, "height_mm": 40, "depth_mm": 4.0, "finish": "Walnut stain", "from_left_mm": 60, "from_bottom_mm": 300,
+             "thickness_mm": None, "rotation": 90, "incision": None, "position": [0, 0.4, 0.1], "normal": [0, 1, 0]},
+        ],
+        "lighting": None,
+        "lamp": None,
+        "electrics_confirmed_by_vendor": False,
+    }
+    task_copy = copy.deepcopy(task)
+    task_copy["spec"]["design"]["personalisation"] = personal
+    pdf, report = wo.build(task_copy, lang, page_url="https://sha2ty.app/tasks/x")
+    assert len(pages(pdf)) == len(pages(wo.build(copy.deepcopy(task), lang, page_url="https://sha2ty.app/tasks/x")[0])) + 1
+    texts = " ".join(report["texts"])
+    assert "Sara" in texts and "40 mm" in texts and "32 × 150 mm" in texts and "200 × 450 mm" in texts and "Walnut stain" in texts
+    assert "مُحَمَّد" in report["texts"]  # exactly as written, marks kept (the sheet shapes it when drawing)
+    P = wo.PZ[lang]
+    assert P["visual"] in texts and P["vertical"] in texts and P["carved"] in texts and f"{P['wood']}: 18 mm" in texts

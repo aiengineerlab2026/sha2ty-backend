@@ -1136,6 +1136,104 @@ def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: L
         c.showPage()
 
 
+PZ = {
+    "ar": {"title": "النص المخصّص والإضاءة", "text": "النص", "part": "المكوّن", "style": "النوع", "font": "الخط", "layout": "الاتجاه",
+           "height": "ارتفاع الحرف", "depth": "العمق", "color": "اللون", "light": "الإضاءة", "horizontal": "أفقي", "vertical": "عمودي",
+           "carved": "منحوت", "raised": "بارز", "incised": "محفور",
+           "visual": "معاينة فقط: الحفر لم يُنفَّذ على ملف 3D، يحدّده الصانع", "geometry": "الحفر منفَّذ على ملف 3D",
+           "size_col": "مقاس النص", "place": "الموضع (من اليسار × من الأسفل)", "finish": "الخشب", "wood": "سُمك الخشب",
+           "lighting": "الإضاءة المطلوبة", "on": "تشغيل", "lamp": "مصباح الحروف", "letter": "الحرف", "name": "الاسم", "size": "المقاس",
+           "body": "جسم المصباح", "decorations": "الأشكال المفرغة", "parts": "المكوّنات",
+           "electrics": "الدائرة الكهربائية ومصدر الطاقة وطريقة التنفيذ يؤكدها الصانع.", "exact": "النص كما كتبه العميل حرفيًا:"},
+    "en": {"title": "Personalised text and lighting", "text": "Text", "part": "Part", "style": "Kind", "font": "Font", "layout": "Layout",
+           "height": "Letter height", "depth": "Depth", "color": "Colour", "light": "Light", "horizontal": "Horizontal", "vertical": "Vertical",
+           "carved": "Carved", "raised": "Raised", "incised": "Incised",
+           "visual": "Preview only: not cut in the 3D file; the maker decides how", "geometry": "Cut in the 3D file",
+           "size_col": "Text size", "place": "Position (from left × from bottom)", "finish": "Wood", "wood": "Wood thickness",
+           "lighting": "Requested light", "on": "On", "lamp": "Letter lamp", "letter": "Letter", "name": "Name", "size": "Size",
+           "body": "Body", "decorations": "Cut-out shapes", "parts": "Components",
+           "electrics": "The wiring, power supply and how it is made are confirmed by the maker.", "exact": "The text exactly as the customer wrote it:"},
+}
+
+
+def draw_personalisation_page(c: Canvas, sh: Sheet, p: dict[str, Any], lang: Lang, title: str, ref: str, page_no: int, total: int) -> None:
+    """One page for the personalised text (exact, with its font, layout, sizes, colour, light and placement), the
+    requested light and a letter lamp's settings. Engraving says whether it was cut in the 3D file or only previewed."""
+    P = PZ[lang]
+    hy = PH - MARGIN - 22
+    c.setFillColor(AMBER)
+    c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
+    head = (MARGIN, hy, PW - 2 * MARGIN, 20)
+    sh.text(head, 0, hy + 4, P["title"], 12, bold=True, color=NAVY)
+    sh.text(head, 200, hy + 5, f"{ref} · {title}", 8, color=MUTED, width=PW - 2 * MARGIN - 290)
+    gen = f"{page_no} / {total}"
+    sh.text(head, PW - 2 * MARGIN - pdfmetrics.stringWidth(gen, "Sans-Bold", 9), hy + 4, gen, 9, bold=True, color=NAVY)
+    box = (MARGIN, MARGIN + 20, PW - 2 * MARGIN, hy - MARGIN - 30)
+    y = hy - 22
+    texts = p.get("texts") or []
+    if texts:
+        sh.text(box, 0, y, P["exact"], 9, bold=True, color=NAVY)
+        y -= 18
+        cols = [("text", 0.17), ("part", 0.1), ("style", 0.07), ("font", 0.1), ("layout", 0.1), ("height", 0.07), ("size_col", 0.09), ("depth", 0.06), ("place", 0.12), ("finish", 0.12)]
+        x = 0.0
+        for key, w in cols:
+            sh.text(box, x * box[2], y, P[key], 7.6, bold=True, color=MUTED, width=w * box[2] - 6)
+            x += w
+        for t in texts:
+            y -= 17
+            if y < box[1] + 80:
+                break
+            fmt = lambda v: "—" if v is None else f"{v:g}"  # noqa: E731
+            values = {
+                "text": t["text"], "part": t.get("part", ""), "style": P.get(t["style"], t["style"]), "font": t.get("font") or "",
+                "layout": P.get(t.get("orientation", "horizontal"), ""), "height": f"{fmt(t.get('letter_height_mm'))} mm",
+                "size_col": f"{fmt(t.get('width_mm'))} × {fmt(t.get('height_mm'))} mm" if t.get("width_mm") else "—",
+                "depth": f"{fmt(t.get('depth_mm'))} mm",
+                "place": f"{fmt(t.get('from_left_mm'))} × {fmt(t.get('from_bottom_mm'))} mm" if t.get("from_left_mm") is not None else "—",
+                "finish": t.get("finish") or "",
+            }
+            x = 0.0
+            for key, w in cols:
+                sh.text(box, x * box[2], y, str(values[key]), 10 if key == "text" else 8, bold=key == "text", color=NAVY, width=w * box[2] - 6)
+                x += w
+            notes = []
+            if t.get("style") == "incised" and t.get("incision"):
+                notes.append(P[t["incision"]])
+            if t.get("thickness_mm"):
+                notes.append(f"{P['wood']}: {t['thickness_mm']:g} mm")
+            if t.get("rotation"):
+                notes.append(f"{round(t['rotation'])}°")
+            if notes:
+                y -= 11
+                sh.text(box, 0.17 * box[2], y, " · ".join(notes), 7, color=MUTED, width=box[2] * 0.8)
+        y -= 26
+    light = p.get("lighting")
+    if light:
+        sh.text(box, 0, y, P["lighting"], 9, bold=True, color=NAVY)
+        y -= 14
+        kelvin = f" · {light['kelvin']} K" if light.get("kelvin") else ""
+        sh.text(box, 0, y, f"{light.get('color')}{kelvin} · {round(float(light.get('intensity', 0)) * 100)}%", 8.5, color=NAVY, width=box[2] * 0.6)
+        y -= 24
+    lamp = p.get("lamp")
+    if lamp:
+        sh.text(box, 0, y, P["lamp"], 9, bold=True, color=NAVY)
+        rows = [
+            (P["letter"], lamp.get("letter", "")), (P["name"], lamp.get("name", "") or "—"),
+            (P["size"], " × ".join(f"{round(float(lamp[k]) * 100, 1)}" for k in ("width", "height", "depth")) + " cm"),
+            (P["body"], f"{lamp.get('body_material', '')} · {lamp.get('body_color', '')}"),
+            (P["decorations"], ", ".join(lamp.get("decorations") or []) or "—"),
+            (P["parts"], "Front panel · Back panel · Diffuser · LED light"),
+        ]
+        for k, v in rows:
+            y -= 14
+            sh.text(box, 0, y, k, 8, color=MUTED, width=box[2] * 0.18)
+            sh.text(box, box[2] * 0.2, y, str(v), 9 if k in (P["letter"], P["name"]) else 8, bold=k in (P["letter"], P["name"]), color=NAVY, width=box[2] * 0.6)
+        y -= 20
+    if p.get("electrics_confirmed_by_vendor"):
+        sh.text(box, 0, max(y, box[1] + 10), P["electrics"], 8.5, bold=True, color=AMBER, width=box[2])
+    c.showPage()
+
+
 # ---------------------------------------------------------------- page planning
 
 
@@ -1675,6 +1773,9 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     draw_pieces = not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
     page_pieces = cut if draw_pieces else []
     total_pages = 1 + (len(component_pages(shots)) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
+    personal = design.get("personalisation") or None
+    if personal:
+        total_pages += 1  # the personalised text and lighting, on a page of their own
     made_refs = {r.get("ref") for r in (page_pieces or cut)}
 
     # No component table. The drawings take that space; the sidebar holds the appearance, materials,
@@ -1938,6 +2039,8 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages, rtl, textures, report)
     elif page_pieces:
         draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages)
+    if personal:
+        draw_personalisation_page(c, sh, personal, lang, str(task.get("title") or ""), ref, total_pages, total_pages)
     c.save()
     report["materials"] = mats
     report["schedule"] = schedule

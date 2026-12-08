@@ -152,6 +152,118 @@ class PartPose(BaseModel):
     rotation: tuple[float, float, float] | None = None
 
 
+# Bidi controls and invisible formatting a paste can carry: they would reorder or hide letters on the product.
+_CONTROLS = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c\ufeff]")
+
+
+def clean_text(value: str) -> str:
+    """The text as it may be made (frontend/lib/designs/text.ts cleanText): no bidi controls, single spaces."""
+    return " ".join(_CONTROLS.sub("", value).split())
+
+
+_LEGACY_STYLES = {"engraved": "incised", "printed": "raised", "illuminated": "raised"}
+_FINISHES = ("match", "walnut", "oak", "ebony", "white", "gold")
+
+
+class TextPlacement(BaseModel):
+    """Where the text is on its part: from the part's left and bottom edges to the text's centre, and the wood's
+    thickness under it (metres; measured by the editor)."""
+
+    model_config = ConfigDict(extra="forbid")
+    from_left: float = Field(ge=0, le=10)
+    from_bottom: float = Field(ge=0, le=10)
+    thickness: float | None = Field(default=None, ge=0, le=2)
+
+
+class TextElement(BaseModel):
+    """Personalised wooden text on one part, in that part's own space (frontend/lib/designs/text.ts TextElement)."""
+
+    model_config = ConfigDict(extra="ignore")  # fields of older saves (colour, light) are dropped, not refused
+    id: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=60)
+    font: Literal["alexandria", "jakarta", "serif", "naskh"] = "alexandria"
+    # carved: sculpted letters with shaped edges; raised: solid letters standing out; incised: cut into the wood.
+    style: Literal["carved", "raised", "incised"]
+    orientation: Literal["horizontal", "vertical"] = "horizontal"
+    align: Literal["start", "center", "end"] = "center"
+    target: str = Field(min_length=1, max_length=120)
+    position: tuple[float, float, float]
+    normal: tuple[float, float, float]
+    rotation: float = Field(default=0, ge=0, lt=360)
+    size: float = Field(ge=0.01, le=0.6)
+    depth: float = Field(ge=0.0005, le=0.03)
+    spacing: float = Field(default=0, ge=-0.2, le=1)
+    # The letters' wood: the part's own (its grain and finish) or a finish of their own (raised and carved only).
+    finish: Literal["match", "walnut", "oak", "ebony", "white", "gold"] = "match"
+    width: float | None = Field(default=None, gt=0, le=10)
+    height: float | None = Field(default=None, gt=0, le=10)
+    placement: TextPlacement | None = None
+    # Incised: "geometry" when the cut was made in the part's mesh, "visual" when only drawn (vendor confirms).
+    incision: Literal["geometry", "visual"] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("style") in _LEGACY_STYLES:
+            data = {**data, "style": _LEGACY_STYLES[data["style"]]}
+            if data["style"] == "incised" and data.get("engraving") == "geometry":
+                data["incision"] = "geometry"
+        return data
+
+    @field_validator("text")
+    @classmethod
+    def _clean(cls, value: str) -> str:
+        cleaned = clean_text(value)
+        if not cleaned:
+            raise ValueError("text is empty")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _style(self) -> TextElement:
+        if self.style == "incised":
+            self.finish = "match"  # an incision is always in the part's own wood
+            if self.incision is None:
+                self.incision = "visual"  # never claimed as cut geometry unless the editor made the cut
+            if self.placement and self.placement.thickness and self.depth >= self.placement.thickness:
+                raise ValueError("The incision is deeper than the wood under it.")
+        else:
+            self.incision = None
+        if sum(v * v for v in self.normal) < 1e-12:
+            raise ValueError("normal must not be zero")
+        return self
+
+
+class Lighting(BaseModel):
+    """The product's light: the preview switch and the light asked for (vendors confirm the electrics)."""
+
+    model_config = ConfigDict(extra="forbid")
+    on: bool = True
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    intensity: float = Field(ge=0, le=1)
+    kelvin: int | None = Field(default=None, ge=1800, le=8000)
+
+
+class LetterLamp(BaseModel):
+    """A letter lamp from the template (frontend/lib/designs/letterLamp.ts): its GLB is generated from these."""
+
+    model_config = ConfigDict(extra="forbid")
+    letter: str = Field(min_length=1, max_length=8)
+    name: str = Field(default="", max_length=40)
+    font: Literal["alexandria", "jakarta", "serif", "naskh"] = "alexandria"
+    name_orientation: Literal["horizontal", "vertical"] = "vertical"
+    width: float = Field(gt=0.05, le=1.5)
+    height: float = Field(gt=0.05, le=1.5)
+    depth: float = Field(gt=0.01, le=0.3)
+    body_material: Literal["wood", "mdf", "acrylic"] = "wood"
+    body_color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    decorations: list[Literal["star", "moon", "heart"]] = Field(default_factory=list, max_length=12)
+
+    @field_validator("letter", "name")
+    @classmethod
+    def _clean(cls, value: str) -> str:
+        return clean_text(value)
+
+
 class ItemEdits(BaseModel):
     """What a save of an item design may change."""
 
@@ -170,6 +282,10 @@ class ItemEdits(BaseModel):
     resize_mode: Literal["proportional", "independent"] | None = None
     # dimensions ÷ the catalogue size per axis; written by the server from `dimensions` (a sent value is replaced).
     scale: tuple[float, float, float] | None = None
+    # Personalised text on the parts, the product's light, and a template lamp's settings.
+    text_elements: list[TextElement] | None = Field(default=None, max_length=40)
+    lighting: Lighting | None = None
+    lamp: LetterLamp | None = None
 
 
 class ItemDesign(ItemEdits):
