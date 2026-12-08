@@ -1144,7 +1144,9 @@ PZ = {
            "size_col": "مقاس النص", "place": "الموضع (من اليسار × من الأسفل)", "finish": "الخشب", "wood": "سُمك الخشب",
            "lighting": "الإضاءة المطلوبة", "on": "تشغيل", "lamp": "مصباح الحروف", "letter": "الحرف", "name": "الاسم", "size": "المقاس",
            "body": "جسم المصباح", "decorations": "الأشكال المفرغة", "parts": "المكوّنات",
-           "electrics": "الدائرة الكهربائية ومصدر الطاقة وطريقة التنفيذ يؤكدها الصانع.", "exact": "النص كما كتبه العميل حرفيًا:"},
+           "electrics": "الدائرة الكهربائية ومصدر الطاقة وطريقة التنفيذ يؤكدها الصانع.", "exact": "النص كما كتبه العميل حرفيًا:",
+           "replaces": "يحل محل الكتابة الأصلية للقطعة (يُصنع في مكانها)",
+           "neon": "كتابة بأنبوب نيون، بدل الكتابة الأصلية للقطعة"},
     "en": {"title": "Personalised text and lighting", "text": "Text", "part": "Part", "style": "Kind", "font": "Font", "layout": "Layout",
            "height": "Letter height", "depth": "Depth", "color": "Colour", "light": "Light", "horizontal": "Horizontal", "vertical": "Vertical",
            "carved": "Carved", "raised": "Raised", "incised": "Incised",
@@ -1152,7 +1154,9 @@ PZ = {
            "size_col": "Text size", "place": "Position (from left × from bottom)", "finish": "Wood", "wood": "Wood thickness",
            "lighting": "Requested light", "on": "On", "lamp": "Letter lamp", "letter": "Letter", "name": "Name", "size": "Size",
            "body": "Body", "decorations": "Cut-out shapes", "parts": "Components",
-           "electrics": "The wiring, power supply and how it is made are confirmed by the maker.", "exact": "The text exactly as the customer wrote it:"},
+           "electrics": "The wiring, power supply and how it is made are confirmed by the maker.", "exact": "The text exactly as the customer wrote it:",
+           "replaces": "Replaces the part's original lettering (made in its place)",
+           "neon": "Neon tube lettering, in place of the part's original lettering"},
 }
 
 
@@ -1199,6 +1203,8 @@ def draw_personalisation_page(c: Canvas, sh: Sheet, p: dict[str, Any], lang: Lan
             notes = []
             if t.get("style") == "incised" and t.get("incision"):
                 notes.append(P[t["incision"]])
+            if t.get("replaces_part"):
+                notes.append(P["neon"] if t.get("geometry") == "neon" else P["replaces"])
             if t.get("thickness_mm"):
                 notes.append(f"{P['wood']}: {t['thickness_mm']:g} mm")
             if t.get("rotation"):

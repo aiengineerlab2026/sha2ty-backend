@@ -121,3 +121,22 @@ def test_text_colour_is_frozen_for_the_vendor():
     item = {"source": SOURCE, "components": {"components": [{"id": "headboard", "name": "Headboard"}]}, "text_elements": [text(style="incised", color="#1e3a8a")]}
     spec = spec_from_version({"id": "d1"}, {"id": "v1", "number": 1, "data": {"item": item}})
     assert spec["design"]["personalisation"]["texts"][0]["color"] == "#1e3a8a"
+
+
+def test_replacing_text_only_on_a_part_the_vendor_marked_and_never_cut_in():
+    from app.schemas.design import TextElement
+    from app.services.shopper_choices import shopper_choice_errors
+
+    base = {"id": "replace-word", "text": "نور", "style": "raised", "target": "word", "position": (0, 0, 0), "normal": (0, 0, 1), "size": 0.08, "depth": 0.008, "replaces": True, "geometry": "neon"}
+    e = TextElement.model_validate(base)
+    assert e.replaces and e.geometry == "neon"
+    assert TextElement.model_validate({**base, "replaces": False}).geometry is None  # only replacing text has a geometry
+    with pytest.raises(ValueError):
+        TextElement.model_validate({**base, "style": "incised"})
+    components = {"components": [{"id": "word", "name": "Word", "custom_text": {"default_text": "Sha2ty"}}, {"id": "base", "name": "Base"}]}
+    item = {"text_elements": [e.model_dump(mode="json")]}
+    assert shopper_choice_errors(item, components) == []
+    on_base = {"text_elements": [{**e.model_dump(mode="json"), "target": "base"}]}
+    assert shopper_choice_errors(on_base, components)
+    twice = {"text_elements": [e.model_dump(mode="json"), {**e.model_dump(mode="json"), "id": "other"}]}
+    assert any("only once" in x for x in shopper_choice_errors(twice, components))

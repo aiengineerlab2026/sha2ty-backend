@@ -64,6 +64,14 @@ class DesignStore:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Version not found.")
         return rows[0]
 
+    async def by_model(self, owner: str, model_id: UUID) -> dict[str, Any] | None:
+        """The owner's design of a catalogue model (one per model: the newest if older duplicates exist)."""
+        rows = await self._call(
+            "GET", f"designs?owner_id=eq.{owner}&source_model_id=eq.{model_id}&kind=eq.item&deleted_at=is.null&select={LIST_FIELDS}&order=updated_at.desc&limit=1",
+            "load the design",
+        )
+        return rows[0] if rows else None
+
     async def by_token(self, owner: str, token: UUID) -> dict[str, Any] | None:
         rows = await self._call("GET", f"designs?owner_id=eq.{owner}&client_token=eq.{token}&deleted_at=is.null&select={LIST_FIELDS}", "load the design")
         return rows[0] if rows else None

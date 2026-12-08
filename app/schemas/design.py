@@ -202,6 +202,10 @@ class TextElement(BaseModel):
     placement: TextPlacement | None = None
     # Incised: "geometry" when the cut was made in the part's mesh, "visual" when only drawn (vendor confirms).
     incision: Literal["geometry", "visual"] | None = None
+    # Replaceable text: the letters replace their part (one the vendor marked components[].custom_text), made as solid
+    # letters or a neon tube along one line through each letter.
+    replaces: bool = False
+    geometry: Literal["solid", "neon"] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -230,6 +234,12 @@ class TextElement(BaseModel):
                 raise ValueError("The incision is deeper than the wood under it.")
         else:
             self.incision = None
+        if self.replaces:
+            self.geometry = self.geometry or "solid"
+            if self.style == "incised":
+                raise ValueError("Replacing text stands where its part was: it cannot be cut in.")
+        else:
+            self.geometry = None
         if sum(v * v for v in self.normal) < 1e-12:
             raise ValueError("normal must not be zero")
         return self

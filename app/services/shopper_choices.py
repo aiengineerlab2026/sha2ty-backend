@@ -39,6 +39,14 @@ def shopper_choice_errors(item: dict[str, Any], components: dict[str, Any] | Non
         kind = spec.get("type") if isinstance(spec, dict) else None
         if kind not in allowed:
             errors.append(f"The vendor does not offer added “{kind}” parts for this model.")
+    # Replaceable text only on a part the vendor marked as customisable text (one text per part).
+    custom = {str(c.get("id")) for c in (components or {}).get("components") or [] if isinstance(c, dict) and c.get("custom_text")}
+    replaced = [str(e.get("target")) for e in item.get("text_elements") or [] if isinstance(e, dict) and e.get("replaces")]
+    for part in replaced:
+        if components is not None and part not in custom:
+            errors.append(f"The vendor does not let customers change the text of “{part}”.")
+    if len(replaced) != len(set(replaced)):
+        errors.append("A part's text can be replaced only once.")
     offered = offered_variants(components)
     for part, variant in (item.get("part_variants") or {}).items():
         if str(variant) not in offered.get(str(part), set()):

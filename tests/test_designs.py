@@ -404,3 +404,14 @@ def test_every_customisation_survives_save_reopen_and_the_request(env):
     assert {m["part_id"]: m["material"]["name"] for m in spec["materials"]} == {"legs": "Walnut", "headboard": "Green linen"}
     assert next(p for p in spec["parts"] if p["id"] == "headboard")["variant"]["name"] == "Tufted"
     assert spec["part_document"]["added"][0]["id"] == "added_shelf"
+
+
+def test_one_design_per_model_customising_again_opens_it(env):
+    fake, client = env
+    first = client.post("/api/designs/from-model", json={"model_id": MODEL}).json()
+    again = client.post("/api/designs/from-model", json={"model_id": MODEL, "item": {"dimensions": {"width": 2.0, "height": 1.1, "depth": 2.1}}}).json()
+    assert again["id"] == first["id"]  # the same design, not a second one
+    assert again["version_count"] == 2  # the edits saved there as a new version
+    assert again["current"]["data"]["item"]["source"]["model_id"] == MODEL
+    assert len([d for d in fake.tables["designs"] if d["source_model_id"] == MODEL]) == 1
+    assert len(client.get("/api/designs").json()["designs"]) == 1

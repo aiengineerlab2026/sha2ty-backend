@@ -159,14 +159,29 @@ async def list_designs(
     limit: int = 30, offset: int = 0,
 ) -> dict[str, Any]:
     limit, offset = max(1, min(limit, 100)), max(0, offset)
-    return {"designs": await store.list_designs(user_id, kind, plan_id, limit, offset), "limit": limit, "offset": offset}
+    return {"designs": unique_per_model(await store.list_designs(user_id, kind, plan_id, limit, offset)), "limit": limit, "offset": offset}
+
+
+def unique_per_model(designs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One design per catalogue model (newest first, so the newest stays): duplicates made before the rule are hidden.
+    ponytail: per page; a duplicate on another page still shows, a DB unique index once old duplicates are merged."""
+    seen: set[str] = set()
+    out = []
+    for d in designs:
+        key = d.get("source_model_id")
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(d)
+    return out
 
 
 @router.get("/library")
 async def customised_models(user_id: User, store: Designs, limit: int = 50, offset: int = 0) -> dict[str, Any]:
     """The planner's "My customised models": the user's item designs with their latest version."""
     limit, offset = max(1, min(limit, 100)), max(0, offset)
-    return {"models": await store.library(user_id, limit, offset), "limit": limit, "offset": offset}
+    return {"models": unique_per_model(await store.library(user_id, limit, offset)), "limit": limit, "offset": offset}
 
 
 # Before /{design_id}: a literal path, not a design id.
@@ -252,6 +267,23 @@ async def from_model(body: FromModelBody, user_id: User, store: Designs) -> dict
         check_choices(body.item.model_dump(mode="json", exclude_none=True), model.get("components"))
         fields = {**fields, **body.item.model_dump(mode="json", exclude_none=True), "source": fields["source"]}
     data = validated({"schema": "sha2ty.design/1", "kind": "item", "item": with_scale(fields)})
+    # One design per model: customising it again opens the design the customer already has (their edits, if sent,
+    # are saved there as a new version) instead of starting a second one.
+    existing = await store.by_model(user_id, body.model_id)
+    if existing:
+        if body.item is not None:
+            current = await store.version(existing["id"], version_id=existing["current_version_id"])
+            # The design keeps the source it started from.
+            data = validated({**data, "item": {**data["item"], "source": current["data"]["item"]["source"]}})
+            if data != validated({**current["data"], "item": with_scale(dict(current["data"]["item"]))}):
+                await store.add_version(
+                    str(existing["id"]), user_id, data, glb_url=own_file(body.glb_url, user_id, "model file"),
+                    thumbnail_url=own_file(body.thumbnail_url, user_id, "thumbnail"), note=body.note or "Saved", client_token=body.client_token,
+                )
+            if existing.get("draft") and not body.draft:  # saved for real now: no longer a draft
+                await store.update_design(UUID(str(existing["id"])), user_id, {"draft": False})
+            existing = await store.get_design(UUID(str(existing["id"])), user_id)
+        return await _full(store, existing)
     return await _create(
         store, user_id,
         {"kind": "item", "title": body.title.strip() or model.get("title") or "", "source_model_id": str(body.model_id),

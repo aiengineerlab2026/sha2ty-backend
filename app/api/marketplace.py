@@ -286,6 +286,9 @@ def personalisation(item: dict[str, Any], names: dict[str, str], removed: set[st
             "thickness_mm": mm(placement.get("thickness")),
             "rotation": e.get("rotation", 0),
             "incision": e.get("incision"),
+            # Replaceable text: the part is not made as modelled; these letters are made in its place.
+            "replaces_part": bool(e.get("replaces")),
+            "geometry": e.get("geometry") if e.get("replaces") else None,
             # Placement on the part (its own space, metres), for the vendor's drawing.
             "position": e["position"],
             "normal": e["normal"],
