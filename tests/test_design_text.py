@@ -110,3 +110,14 @@ def test_a_request_without_personalisation_is_unchanged():
 
     spec = spec_from_version({"id": "d1"}, {"id": "v1", "number": 1, "data": {"item": {"source": SOURCE}}})
     assert "personalisation" not in spec["design"]
+
+
+def test_text_colour_is_frozen_for_the_vendor():
+    from app.api.marketplace import spec_from_version
+
+    assert TextElement.model_validate(text(color="#8b1e1e")).color == "#8b1e1e"
+    with pytest.raises(ValidationError):
+        TextElement.model_validate(text(color="crimson"))
+    item = {"source": SOURCE, "components": {"components": [{"id": "headboard", "name": "Headboard"}]}, "text_elements": [text(style="incised", color="#1e3a8a")]}
+    spec = spec_from_version({"id": "d1"}, {"id": "v1", "number": 1, "data": {"item": item}})
+    assert spec["design"]["personalisation"]["texts"][0]["color"] == "#1e3a8a"

@@ -280,6 +280,7 @@ def personalisation(item: dict[str, Any], names: dict[str, str], removed: set[st
             # Raised and carved: how far it stands out; incised: how deep it is cut.
             "depth_mm": mm(e["depth"]),
             "finish": finishes.get(e.get("finish", "match"), e.get("finish")),
+            "color": e.get("color"),
             "from_left_mm": mm(placement.get("from_left")),
             "from_bottom_mm": mm(placement.get("from_bottom")),
             "thickness_mm": mm(placement.get("thickness")),

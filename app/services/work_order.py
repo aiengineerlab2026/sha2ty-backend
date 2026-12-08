@@ -1190,7 +1190,7 @@ def draw_personalisation_page(c: Canvas, sh: Sheet, p: dict[str, Any], lang: Lan
                 "size_col": f"{fmt(t.get('width_mm'))} × {fmt(t.get('height_mm'))} mm" if t.get("width_mm") else "—",
                 "depth": f"{fmt(t.get('depth_mm'))} mm",
                 "place": f"{fmt(t.get('from_left_mm'))} × {fmt(t.get('from_bottom_mm'))} mm" if t.get("from_left_mm") is not None else "—",
-                "finish": t.get("finish") or "",
+                "finish": " · ".join(x for x in (t.get("finish") or "", t.get("color") or "") if x),
             }
             x = 0.0
             for key, w in cols:

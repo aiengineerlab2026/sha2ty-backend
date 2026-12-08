@@ -178,7 +178,7 @@ class TextPlacement(BaseModel):
 class TextElement(BaseModel):
     """Personalised wooden text on one part, in that part's own space (frontend/lib/designs/text.ts TextElement)."""
 
-    model_config = ConfigDict(extra="ignore")  # fields of older saves (colour, light) are dropped, not refused
+    model_config = ConfigDict(extra="ignore")  # fields of older saves (light) are dropped, not refused
     id: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=60)
     font: Literal["alexandria", "jakarta", "serif", "naskh"] = "alexandria"
@@ -195,6 +195,8 @@ class TextElement(BaseModel):
     spacing: float = Field(default=0, ge=-0.2, le=1)
     # The letters' wood: the part's own (its grain and finish) or a finish of their own (raised and carved only).
     finish: Literal["match", "walnut", "oak", "ebony", "white", "gold"] = "match"
+    # The customer's colour: a tint over raised and carved letters, the paint in an incision (none: the wood as is).
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
     width: float | None = Field(default=None, gt=0, le=10)
     height: float | None = Field(default=None, gt=0, le=10)
     placement: TextPlacement | None = None
