@@ -337,6 +337,8 @@ async def from_plan(body: FromPlanBody, user_id: User, store: Designs, plan_stor
 @router.post("/{design_id}/versions", status_code=status.HTTP_201_CREATED)
 async def save_version(design_id: UUID, body: SaveVersionBody, user_id: User, store: Designs, plan_store: Plans) -> dict[str, Any]:
     design = await store.get_design(design_id, user_id)
+    if body.expected_version is not None and body.expected_version != design["version_count"]:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This design was saved elsewhere meanwhile: reopen it to see the latest version.")
     previous = (await store.version(design_id, version_id=design["current_version_id"]))["data"]
     if design["kind"] == "item":
         if body.item is None:

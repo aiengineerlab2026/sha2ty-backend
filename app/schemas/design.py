@@ -392,6 +392,9 @@ class SaveVersionBody(BaseModel):
     thumbnail_url: str | None = None
     note: str = Field(default="", max_length=500)
     client_token: UUID | None = None
+    # The version the client started from: a save made after someone else's newer one is refused (409), never
+    # overwrites it (the phone saving a room's AR layout while the web saved too).
+    expected_version: int | None = Field(default=None, ge=0)
 
 
 class RestoreBody(BaseModel):
