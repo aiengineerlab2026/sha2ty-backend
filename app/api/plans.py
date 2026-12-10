@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/plans", tags=["plans"])
 # Building a plan (from dimensions / an image, correction, validation) is public so guests can design;
 # saving, listing, loading and exporting plans require a signed-in user.
-ALLOWED = {"image/png", "image/jpeg", "image/jpg"}
+ALLOWED = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
 # Bump when the conversion changes (walls, rooms, scale, geometry): cached plans from older code are not reused.
 PLAN_CACHE_VERSION = f"plan-3d-v2/{SCHEMA_VERSION}"  # v2: printed areas calibrate the scale
 
@@ -175,94 +175,167 @@ async def from_image(
     return await _convert(request, image, height, wall_thickness, width, depth, debug, use_vision=True)
 
 
+def _plan_log(event: str, **fields: Any) -> None:
+    """One structured line per processing step: `plan_convert {"event": …, …}` (grep-able, JSON-parsable)."""
+    logger.info("plan_convert %s", json.dumps({"event": event, **fields}, default=str, ensure_ascii=False))
+
+
+def _line(obj: dict[str, Any]) -> str:
+    """One NDJSON line browsers can parse: NaN/Infinity (invalid JSON) become null, numpy scalars plain numbers."""
+
+    def clean(v: Any) -> Any:
+        if isinstance(v, dict):
+            return {k: clean(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [clean(x) for x in v]
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        return v.item() if hasattr(v, "item") and not isinstance(v, (str, bytes)) else v
+
+    return json.dumps(clean(obj), allow_nan=False) + "\n"
+
+
+def normalize_upload(raw: bytes, mime: str) -> tuple[bytes, str, tuple[int, int]]:
+    """PNG and JPEG pass through; WebP (and a JPEG/PNG the browser mislabelled) is re-encoded as PNG, a format
+    every vision model and OpenCV build reads. Raises ValueError when the bytes are not an image."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            size, fmt = img.size, (img.format or "").upper()
+            if fmt in ("PNG", "JPEG") and mime in ALLOWED - {"image/webp"}:
+                return raw, "image/jpeg" if fmt == "JPEG" else "image/png", size
+            out = io.BytesIO()
+            img.convert("RGBA" if img.mode in ("RGBA", "LA", "P") else "RGB").save(out, "PNG")
+            return out.getvalue(), "image/png", size
+    except OSError as exc:
+        raise ValueError("Could not read this image.") from exc
+
+
 async def _convert(request: Request, image: UploadFile, height, wall_thickness, width, depth, debug, use_vision: bool, exports: bool = False) -> StreamingResponse:
     raw = await image.read()
     if len(raw) > get_settings().max_image_bytes:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "Images must be 20 MB or smaller.")
     mime = (image.content_type or "").split(";")[0].strip().lower()
     if mime not in ALLOWED:
-        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Upload a PNG or JPG floor plan.")
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Upload a PNG, JPG or WebP floor plan.")
     # The vision model reads the whole layout first (cached per image); OpenCV then measures and refines.
     try:
-        with Image.open(io.BytesIO(raw)) as probe:
-            size = probe.size
-    except OSError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Could not read this image.") from exc
+        raw, mime, size = await run_in_threadpool(normalize_upload, raw, mime)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     settings = get_settings()
     loop = asyncio.get_running_loop()
     events: asyncio.Queue = asyncio.Queue()
+    upload = hashlib.sha256(raw).hexdigest()[:12]  # the plan-debug folder's name too
 
     def stage(name: str, percent: int) -> None:  # called from the conversion thread
         loop.call_soon_threadsafe(events.put_nowait, {"stage": name, "progress": percent})
 
     async def stream():
-        """NDJSON progress lines {"stage", "progress"} (0–100), then {"success": true, "plan": …} or {"error": …}.
+        """NDJSON progress lines {"stage", "progress"} (0–100), then {"success": true, "plan": …} or
+        {"error", "status", "stage"}: every failure ends the stream with an error line naming the stage it hit.
 
         The model call has no progress of its own: its percentage follows the elapsed time against the
         usual latency (OPENAI_PLAN_EXPECTED_SECONDS) and never passes 70 until it answers. The later
         stages are reported by the conversion as it reaches them.
         """
-        yield json.dumps({"stage": "Analyzing", "progress": 2}) + "\n"
-        db = request.app.state.auth_http
-        model = await vision.current_model(settings, db) if use_vision else ""
-        debugging = str(debug).lower() in {"1", "true", "yes"}
-        # The same image, sizes and vision model → the finished plan from model_cache: no model call,
-        # no conversion. Debug runs always convert (their images are not cached).
-        key = hashlib.sha256(raw + f"|{height}|{wall_thickness}|{width}|{depth}|{model}|{PLAN_CACHE_VERSION}".encode()).hexdigest()
-        cached = await vision.cache_get(settings, db, key, table="model_cache") if settings.plan_vision_cache and not debugging else None
-        if cached:
-            logger.info("Floor plan from the cache (%s): no model call, no conversion", model or "opencv")
-            payload = {**cached, "cached": True, "preview_image": await run_in_threadpool(preview_data_url, raw)}
-            if exports and payload["walls"] and not _exports_exist(raw):
-                payload.update(await run_in_threadpool(_write_exports, raw, payload))
-            yield json.dumps({"stage": "Done", "progress": 100, "success": True, "plan": payload}) + "\n"
-            return
-        task = asyncio.create_task(analyze_plan(raw, mime, size, settings, vision.client_for(request.app.state, model), model, db=request.app.state.auth_http) if use_vision else asyncio.sleep(0))
+        current = "Analyzing"
         started = loop.time()
-        while not task.done():
-            await asyncio.wait({task}, timeout=1.0)
-            elapsed = loop.time() - started
-            yield json.dumps({"stage": "Analyzing", "progress": int(2 + 68 * (1 - math.exp(-elapsed / settings.openai_plan_expected_seconds)))}) + "\n"
-        analysis = task.result()
-        conversion = asyncio.create_task(
-            run_in_threadpool(
-                partial(
-                    plan_from_image, raw, wall_height=height, wall_thickness=wall_thickness, width_m=width, depth_m=depth,
-                    debug=debugging, analysis=analysis, on_stage=stage,
+        try:
+            yield _line({"stage": current, "progress": 2})
+            db = request.app.state.auth_http
+            model = await vision.current_model(settings, db) if use_vision else ""
+            debugging = str(debug).lower() in {"1", "true", "yes"}
+            _plan_log("start", upload=upload, mime=mime, size=size, bytes=len(raw), model=model or "opencv", exports=exports, debug=debugging)
+            # The same image, sizes and vision model → the finished plan from model_cache: no model call,
+            # no conversion. Debug runs always convert (their images are not cached).
+            key = hashlib.sha256(raw + f"|{height}|{wall_thickness}|{width}|{depth}|{model}|{PLAN_CACHE_VERSION}".encode()).hexdigest()
+            cached = await vision.cache_get(settings, db, key, table="model_cache") if settings.plan_vision_cache and not debugging else None
+            if cached:
+                _plan_log("cache_hit", upload=upload, model=model or "opencv", rooms=len(cached.get("rooms") or []))
+                payload = {**cached, "cached": True, "preview_image": await run_in_threadpool(preview_data_url, raw)}
+                if exports and payload["walls"] and not _exports_exist(raw):
+                    payload.update(await _exports(raw, payload, upload))
+                yield _line({"stage": "Done", "progress": 100, "success": True, "plan": payload})
+                return
+            analysis = None
+            if use_vision:
+                task = asyncio.create_task(analyze_plan(raw, mime, size, settings, vision.client_for(request.app.state, model), model, db=db))
+                while not task.done():
+                    await asyncio.wait({task}, timeout=1.0)
+                    elapsed = loop.time() - started
+                    yield _line({"stage": current, "progress": int(2 + 68 * (1 - math.exp(-elapsed / settings.openai_plan_expected_seconds)))})
+                try:
+                    analysis = task.result()
+                except Exception as exc:  # noqa: BLE001 - the model is guidance only: OpenCV still reads the plan
+                    logger.exception("Plan vision analysis failed")
+                    _plan_log("vision_failed", upload=upload, model=model, error=repr(exc)[:300])
+                _plan_log("vision_done", upload=upload, model=model, seconds=round(loop.time() - started, 1),
+                          rooms=len(analysis.rooms) if analysis else None, walls=len(analysis.walls) if analysis else None,
+                          scale_references=len(analysis.scale_references) if analysis else None, issues=analysis.issues if analysis else None)
+            current = "Extracting rooms"
+            conversion = asyncio.create_task(
+                run_in_threadpool(
+                    partial(
+                        plan_from_image, raw, wall_height=height, wall_thickness=wall_thickness, width_m=width, depth_m=depth,
+                        debug=debugging, analysis=analysis, on_stage=stage,
+                    )
                 )
             )
-        )
-        while not conversion.done() or not events.empty():
-            getter = asyncio.create_task(events.get())
-            done, _ = await asyncio.wait({getter, conversion}, return_when=asyncio.FIRST_COMPLETED)
-            if getter in done:
-                yield json.dumps(getter.result()) + "\n"
-            else:
-                getter.cancel()
-        try:
-            payload = conversion.result()
-        except ValueError as exc:
-            yield json.dumps({"error": str(exc), "status": 400}) + "\n"
-            return
-        except Exception as exc:  # noqa: BLE001 - reported to the user, logged below
-            logger.exception("Floor plan conversion failed")
-            yield json.dumps({"error": f"Could not convert this floor plan ({exc}).", "status": 500}) + "\n"
-            return
-        vision_failed = use_vision and analysis is None and vision.configured(settings, model)
-        if vision_failed:
-            payload["warnings"] = ["The vision model was unavailable, so this plan was read with OpenCV only.", *payload["warnings"]]
-        w, d, h = room_extents(payload)
-        payload["extents"] = {"width": w, "depth": d, "height": h}
-        logger.info("Plan 3D extents %.2f × %.2f × %.2f m, %d walls, %d floors, %d fixtures", w, d, h, len(payload["walls"]), len(payload["zones"]), len(payload.get("fixtures") or []))
-        if exports and payload["walls"]:  # also with validation problems: they are listed with the model
-            payload.update(await run_in_threadpool(_write_exports, raw, payload))
-        # A fallback after a failed model call is not cached: the next upload tries the model again.
-        if settings.plan_vision_cache and not debugging and not vision_failed:
-            stored = {k: v for k, v in payload.items() if k not in ("preview_image", "debug_images")}
-            await vision.cache_put(settings, db, key, "floor_plan_3d", model or "opencv", stored, table="model_cache")
-        yield json.dumps({"stage": "Done", "progress": 100, "success": True, "plan": payload}) + "\n"
+            while not conversion.done() or not events.empty():
+                getter = asyncio.create_task(events.get())
+                done, _ = await asyncio.wait({getter, conversion}, return_when=asyncio.FIRST_COMPLETED)
+                if getter in done:
+                    current = getter.result()["stage"]
+                    yield _line(getter.result())
+                else:
+                    getter.cancel()
+            try:
+                payload = conversion.result()
+            except ValueError as exc:
+                _plan_log("conversion_failed", upload=upload, stage=current, error=str(exc)[:300])
+                yield _line({"error": str(exc), "status": 400, "stage": current})
+                return
+            scale = payload.get("scale") or {}
+            _plan_log("converted", upload=upload, source=payload.get("geometry_source"), rooms=len(payload.get("rooms") or []),
+                      zones=[{"id": z.get("id"), "name": z.get("name")} for z in payload.get("zones") or []],
+                      calibration={k: scale.get(k) for k in ("source", "confidence", "meters_per_pixel", "estimated", "conflict", "line_unit")},
+                      validation_errors=(payload.get("validation") or {}).get("errors"))
+            vision_failed = use_vision and analysis is None and vision.configured(settings, model)
+            if vision_failed:
+                payload["warnings"] = ["The vision model was unavailable, so this plan was read with OpenCV only.", *payload["warnings"]]
+            current = "Generating 3D"
+            w, d, h = room_extents(payload)
+            payload["extents"] = {"width": w, "depth": d, "height": h}
+            _plan_log("extents", upload=upload, width=w, depth=d, height=h, walls=len(payload["walls"]), floors=len(payload["zones"]))
+            if exports and payload["walls"]:  # also with validation problems: they are listed with the model
+                payload.update(await _exports(raw, payload, upload))
+            # A fallback after a failed model call is not cached: the next upload tries the model again.
+            if settings.plan_vision_cache and not debugging and not vision_failed:
+                stored = {k: v for k, v in payload.items() if k not in ("preview_image", "debug_images")}
+                try:
+                    await vision.cache_put(settings, db, key, "floor_plan_3d", model or "opencv", stored, table="model_cache")
+                except Exception as exc:  # noqa: BLE001 - a cache is never worth losing the plan for
+                    _plan_log("cache_put_failed", upload=upload, error=repr(exc)[:300])
+            current = "Done"
+            line = _line({"stage": "Done", "progress": 100, "success": True, "plan": payload})
+            _plan_log("done", upload=upload, seconds=round(loop.time() - started, 1), bytes=len(line))
+            yield line
+        except Exception as exc:  # noqa: BLE001 - the client always gets an error line, never a cut stream
+            logger.exception("Floor plan conversion failed at %s", current)
+            _plan_log("failed", upload=upload, stage=current, error=repr(exc)[:300])
+            yield _line({"error": f"Could not convert this floor plan while {current.lower()} ({type(exc).__name__}: {exc}).", "status": 500, "stage": current})
 
     return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+async def _exports(raw: bytes, payload: dict[str, Any], upload: str) -> dict[str, Any]:
+    """GLB/DXF downloads are optional: a failed export is a warning on a plan whose rooms are fine."""
+    try:
+        return await run_in_threadpool(_write_exports, raw, payload)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Plan export failed")
+        _plan_log("export_failed", upload=upload, error=repr(exc)[:300])
+        return {"warnings": [*payload.get("warnings", []), "The GLB/DXF download could not be created; the rooms are unaffected."]}
 
 
 @router.post("/segment")
@@ -399,11 +472,8 @@ def _write_exports(raw: bytes, payload: dict[str, Any]) -> dict[str, str]:
     key = hashlib.sha256(raw).hexdigest()[:24]
     glb = build_room_glb(payload)
     (folder / f"{key}.glb").write_bytes(glb)
-    scene = trimesh.load(io.BytesIO(glb), file_type="glb")
-    names = list(scene.graph.nodes_geometry)
-    logger.info("GLB %s: %d meshes (%d walls, %d floors, %d doors, %d windows), bounds %s", key, len(names),
-                sum(n.startswith("wall_") for n in names), sum(n.endswith("_floor") for n in names),
-                sum(n.startswith("door_") for n in names), sum(n.startswith("window_") for n in names), scene.bounds.round(2).tolist())
+    names = list(trimesh.load(io.BytesIO(glb), file_type="glb").graph.nodes_geometry)
+    _plan_log("glb", key=key, meshes=len(names), walls=sum(n.startswith("wall_") for n in names), floors=sum(n.endswith("_floor") for n in names))
     (folder / f"{key}.dxf").write_bytes(export_plan_dxf(payload))
     return {"glb_url": f"/api/plans/files/{key}.glb", "dxf_url": f"/api/plans/files/{key}.dxf"}
 

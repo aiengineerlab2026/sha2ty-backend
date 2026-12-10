@@ -24,14 +24,19 @@ from app.schemas.plan_analysis import ImageSize, LlmPlan, PlanAnalysis
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "plan-analysis-v4"  # bump when PROMPT or the schema changes: it invalidates the cache (v4: printed areas)
+SCHEMA_VERSION = "plan-analysis-v5"  # bump when PROMPT or the schema changes: it invalidates the cache (v5: languages, unitless mm)
 SNAP = 0.012  # normalised distance under which wall ends are the same corner
 PROMPT = """You are an architect reading a 2D floor plan image. Describe the apartment's STRUCTURE as JSON:
 rooms, walls, doors, windows and balconies only.
 
 Coordinates: normalised to the image, origin top-left, x to the right, y downwards, 0..1. Never pixels or metres.
 
-rooms: every enclosed or open space, with its name as printed and its type. Use "garden" for gardens and lawns,
+rooms: every enclosed or open space, with its name exactly as printed, in the drawing's language and spelling
+  ("SÉJOUR", "CHAMBRE 2", "SALLE D'EAU", "غرفة نوم"; never translated), and its type (French: séjour/salon = living,
+  chambre = bedroom, cuisine = kitchen, salle de bains/salle d'eau/WC = bathroom, dégagement/couloir/entrée = hall,
+  dressing/placard = closet, cellier/buanderie = laundry, bureau = office, terrasse/balcon/jardin outdoor). Rooms
+  with the same printed name ("CHAMBRE" three times) are separate rooms, each with its own id. Give every room
+  that is drawn its own id, even unnamed ones (name ""). Use "garden" for gardens and lawns,
   "terrace" for terraces and decks, "balcony" for balconies (all outdoor), "stairs" for staircases (circulation,
   not a room), "hall" for halls and corridors. An open living/kitchen area without a separating wall is still two
   rooms in one space: list both and put each in the other's connects_to. A balcony/terrace lies OUTSIDE the
@@ -56,7 +61,9 @@ windows: the segment along its wall.
 furniture: always an empty list. Do not report beds, sofas, tables, chairs, kitchen units, appliances or
   bathroom fixtures: they are not part of the apartment's structure.
 scale_references: written wall lengths and dimension lines (real_m from the text, "annotated", the segment
-  between the line's two ticks) and interior doors (jamb to jamb, ~0.8 m, "inferred"), as a segment along the
+  between the line's two ticks; copy the number exactly as written to text). Architectural drawings often print
+  lengths without a unit: 3963, 4008, 22424 are MILLIMETRES (real_m 3.963, 4.008, 22.424), 450 or 380 usually
+  centimetres. List every dimension line you can read, including chained ones and the overall length and interior doors (jamb to jamb, ~0.8 m, "inferred"), as a segment along the
   measured side. Never a room area.
 warnings: anything unclear. Return only what you can see; do not invent rooms."""
 
