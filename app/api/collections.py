@@ -223,7 +223,7 @@ async def customise(collection_id: UUID, body: CustomiseBody, user_id: User, sto
     title = body.title.strip() or c["name"]
     plan = await plan_store.insert_plan({
         "owner_id": user_id, "name": title, "source": scene.get("source") or "dimensions", "source_image_url": scene.get("source_image_url"),
-        "geometry": scene.get("geometry") or {}, "items": scene.get("items") or [], "camera": scene.get("camera"), "warnings": scene.get("warnings") or [],
+        "geometry": {**(scene.get("geometry") or {}), "room_set": True}, "items": scene.get("items") or [], "camera": scene.get("camera"), "warnings": scene.get("warnings") or [],
     })
     snap = snapshot(plan)
     data = validated({"schema": "sha2ty.design/1", "kind": plan_kind(snap), "plan": snap.model_dump(mode="json")})
