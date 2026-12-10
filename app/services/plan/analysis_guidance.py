@@ -15,6 +15,7 @@ import numpy as np
 from shapely.geometry import Point, Polygon
 
 from app.schemas.plan_analysis import PlanAnalysis
+from app.services.plan.dimension_ocr import bare_number, fold, parse_room_label, printed_name
 from app.services.plan.room_segmenter import RoomLabel
 from app.services.plan.scale_estimator import DOOR_WIDTH_M
 
@@ -37,11 +38,13 @@ def _px(p, size) -> tuple[float, float]:
 
 def labels_from_analysis(analysis: PlanAnalysis | None, labels: list[RoomLabel], size: tuple[int, int]) -> list[RoomLabel]:
     """Model rooms become labels unless the plan's own (OCR) labels already name them: same type inside
-    it, the type written in a label ("Living Room and Kitchen"), or an open-plan area (living / kitchen /
-    dining) when the plan labels its open space itself — printed labels decide how it is divided."""
+    it, the type written in as many labels as the model has such rooms ("Living Room and Kitchen"; three
+    bedrooms need three), or an open-plan area (living / kitchen / dining) when the plan labels its open space
+    itself — printed labels decide how it is divided. Each label keeps the name printed on the plan
+    ("Chambre", "Séjour"); repeated names stay apart because every room gets its own id downstream."""
     if not analysis:
         return []
-    printed = " ".join(l.text.lower() for l in labels)
+    printed = [fold(l.text) for l in labels]
     open_plan = {"living", "kitchen", "dining"}
     out = []
     for room in analysis.rooms:
@@ -49,7 +52,10 @@ def labels_from_analysis(analysis: PlanAnalysis | None, labels: list[RoomLabel],
         kind = KIND[room.type]
         if any(l.kind == kind and poly.contains(Point(l.x, l.y)) for l in labels):
             continue
-        if NAME[room.type].split()[0].lower() in printed or (kind in open_plan and any(l.kind in open_plan for l in labels)):
+        word = NAME[room.type].split()[0].lower()
+        if sum(word in t for t in printed) >= sum(r.type == room.type for r in analysis.rooms):
+            continue
+        if kind in open_plan and any(l.kind in open_plan for l in labels):
             continue
         anchor = poly.representative_point()
         dims = None
@@ -57,11 +63,17 @@ def labels_from_analysis(analysis: PlanAnalysis | None, labels: list[RoomLabel],
             dims = (room.estimated_width_m, room.estimated_length_m)  # written on the plan: calibrate() checks it against the drawing
         out.append(
             RoomLabel(
-                name=NAME[room.type], kind=kind, x=anchor.x, y=anchor.y, box=(anchor.x - 1, anchor.y - 1, 2, 2), text=room.name,
+                name=room_name(room.name, room.type), kind=kind, x=anchor.x, y=anchor.y, box=(anchor.x - 1, anchor.y - 1, 2, 2), text=room.name,
                 dims_m=dims, dims_text=room.dimension_text if dims else None, **vision_area(room),
             )
         )
     return out
+
+
+def room_name(printed: str, room_type: str) -> str:
+    """The model's name for a room as printed (vocabulary names for English labels, as OCR gives them)."""
+    named = parse_room_label(printed) if printed.strip() else None
+    return named[0] if named else (printed_name(printed) or NAME[room_type])
 
 
 def vision_area(room) -> dict:
@@ -149,7 +161,11 @@ def object_references(analysis: PlanAnalysis | None, gray: np.ndarray, size: tup
             continue
         if r.kind == "dimension_annotation":
             if r.dimension_source == "annotated":
-                refs.append({"source": "annotation", "label": f"Dimension {r.text or ''} = {r.real_m:.2f} m".replace("  ", " "), "mpp": r.real_m / length, "weight": 1.5})
+                ref = {"source": "annotation", "label": f"Dimension {r.text or ''} = {r.real_m:.2f} m".replace("  ", " "), "mpp": r.real_m / length, "weight": 1.5}
+                if (value := bare_number(r.text)) is not None:
+                    # No unit printed: the model's metres are a guess (3963 read as 3963 m); resolve_line_units decides.
+                    ref.update(printed_value=value, length_px=length)
+                refs.append(ref)
             continue
         if r.kind == "door":
             continue  # door_references measures doors on the detected openings

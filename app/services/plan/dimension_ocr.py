@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 FT = 0.3048
 INCH = 0.0254
 
+# (needle, display name, kind). Needles are matched on folded text (lowercase, accents removed). A display name of
+# None keeps the name as printed ("Séjour", "Chambre 2", "WC"): English labels get their usual short names.
 ROOM_NAMES = (
     ("living room", "Living Room", "living"),
     ("living", "Living Room", "living"),
@@ -30,21 +33,64 @@ ROOM_NAMES = (
     ("bed room", "Bedroom", "bedroom"),
     ("bathroom", "Bathroom", "bathroom"),
     ("bath", "Bathroom", "bathroom"),
-    ("wc", "Bathroom", "bathroom"),
+    ("wc", None, "bathroom"),
     ("powder", "Bathroom", "bathroom"),
     ("patio", "Patio", "patio"),
     ("deck", "Patio", "patio"),
     ("balcony", "Balcony", "patio"),
     ("terrace", "Terrace", "patio"),
+    ("garden", "Garden", "patio"),
     ("closet", "Closet", "closet"),
     ("wardrobe", "Closet", "closet"),
     ("laundry", "Laundry", "laundry"),
     ("hall", "Hall", "hall"),
     ("foyer", "Foyer", "hall"),
     ("entry", "Entry", "hall"),
+    ("stair", "Stairs", "stairs"),
     ("garage", "Garage", "garage"),
     ("office", "Office", "room"),
     ("study", "Study", "room"),
+    # French architectural labels.
+    ("salle a manger", None, "dining"),
+    ("salle de bain", None, "bathroom"),
+    ("salle d eau", None, "bathroom"),
+    ("sdb", None, "bathroom"),
+    ("toilettes", None, "bathroom"),
+    ("sejour", None, "living"),
+    ("salon", None, "living"),
+    ("cuisine", None, "kitchen"),
+    ("suite parentale", None, "bedroom"),
+    ("chambre", None, "bedroom"),
+    ("degagement", None, "hall"),
+    ("couloir", None, "hall"),
+    ("circulation", None, "hall"),
+    ("entree", None, "hall"),
+    ("palier", None, "hall"),
+    ("escalier", None, "stairs"),
+    ("terrasse", None, "patio"),
+    ("balcon", None, "patio"),
+    ("loggia", None, "patio"),
+    ("jardin", None, "patio"),
+    ("dressing", None, "closet"),
+    ("placard", None, "closet"),
+    ("rangement", None, "closet"),
+    ("cellier", None, "laundry"),
+    ("buanderie", None, "laundry"),
+    ("bureau", None, "room"),
+    # Arabic.
+    ("غرفة نوم", None, "bedroom"),
+    ("نوم", None, "bedroom"),
+    ("ريسبشن", None, "living"),
+    ("معيشة", None, "living"),
+    ("صالة", None, "living"),
+    ("سفرة", None, "dining"),
+    ("مطبخ", None, "kitchen"),
+    ("حمام", None, "bathroom"),
+    ("بلكونة", None, "patio"),
+    ("شرفة", None, "patio"),
+    ("ممر", None, "hall"),
+    ("طرقة", None, "hall"),
+    ("مكتب", None, "room"),
 )
 
 # Normalise the many glyphs OCR and drawings use for feet, inches and "by".
@@ -60,7 +106,7 @@ _FT_IN = re.compile(
 )
 _INCH = re.compile(r'^\s*(?P<v>\d+(?:\.\d+)?)\s*(?:in\.?|inch(?:es)?|"|\'\')\s*$', re.IGNORECASE)
 _METRIC = re.compile(r"^\s*(?P<v>\d+(?:[.,]\d+)?)\s*(?P<u>mm|cm|m|meters?|metres?|متر|سم)\s*$", re.IGNORECASE)
-_BARE = re.compile(r"^\s*(?P<v>\d+(?:\.\d+)?)\s*$")
+_BARE = re.compile(r"^\s*(?P<v>\d+(?:[.,]\d+)?)\s*$")
 # "12 6" — OCR lost both marks of 12'6"
 _FT_IN_BARE = re.compile(r"^\s*(?P<ft>\d{1,2})\s+(?P<inch>\d{1,2})\s*$")
 _PAIR = re.compile(r"\s*(?:x|by)\s*", re.IGNORECASE)
@@ -126,6 +172,10 @@ def parse_length(token: str) -> tuple[float, str, bool] | None:
     if m := _INCH.match(t):
         return float(m["v"]) * INCH, "in", False
     if m := _BARE.match(t):
+        if re.fullmatch(r"\d{1,3},\d{3}", m["v"]):
+            return float(m["v"].replace(",", "")), "unknown", True  # "1,500": a thousands separator
+        if "," in m["v"]:
+            return float(m["v"].replace(",", ".")), "m", True  # "4,20": a decimal comma is a European drawing, metres
         return float(m["v"]), "unknown", True
     return None
 
@@ -154,6 +204,11 @@ def parse_dimension(text: str, drawing_unit: str | None = None) -> Dimension | N
     units = {u for u in (ua, ub) if u != "unknown"}
     if len(units) > 1:
         return None
+    if not units and min(va, vb) >= 100 and va == int(va) and vb == int(vb):
+        # Unitless 3–5 digit sizes ("3963 x 4008") are millimetres on architectural drawings, or centimetres
+        # when millimetres would make a room under 0.6 m ("450 x 380"). calibrate() checks them against the drawing.
+        factor = 0.001 if min(va, vb) >= 600 else 0.01
+        return Dimension(va * factor, vb * factor, "m", True, m.group(0).strip()) if max(va, vb) * factor <= 60 else None
     if not units:
         uncertain = True
     unit = next(iter(units)) if units else (drawing_unit or "unknown")
@@ -204,16 +259,46 @@ def parse_dimension_pair(text: str) -> tuple[float, float] | None:
     return (dim.a, dim.b) if dim else None
 
 
+def fold(text: str) -> str:
+    """Matching form of a label: lowercase, accents removed (é → e), anything but letters and spaces dropped."""
+    decomposed = unicodedata.normalize("NFKD", normalize(text).lower())
+    letters = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", re.sub(r"[\W\d_]+", " ", letters)).strip()
+
+
+_SMALL_WORDS = {"de", "du", "des", "d", "la", "le", "les", "l", "a", "à", "et", "and", "of", "en"}
+
+
+def printed_name(text: str) -> str:
+    """The room name as printed, without its size or area: "SALLE DE BAINS 12,22 m²" → "Salle de Bains",
+    "CHAMBRE 2" → "Chambre 2". All-caps labels are title-cased (abbreviations such as WC, SDB stay as they are)."""
+    t = normalize(text)
+    t = _AREA.sub(" ", t)
+    t = re.sub(r"\d[\d\s'\".,\-]*(?:ft|feet|in|m|cm|mm)?\s*(?:x|by)\s*\d[\d\s'\".,\-]*(?:ft|feet|in|m|cm|mm)?", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b\d+[.,]\d+\b|\b\d{3,}\b", " ", t)  # stray measurements; a room number (1, 2, 12) stays
+    t = re.sub(r"\s+", " ", t).strip(" -/:,;")
+    if t != t.upper():
+        return t
+    words = []
+    for i, w in enumerate(t.split()):
+        low = w.lower()
+        if not re.search(r"[aeiouyéèêàâîôû]", low) or not w.isalpha() and len(w) <= 3 and not w[0].isdigit():
+            words.append(w)  # WC, SDB, CH.
+        elif i and (low in _SMALL_WORDS or re.fullmatch(r"[dl]'\w+", low)):
+            words.append(low if low in _SMALL_WORDS else low[:2] + low[2:].capitalize())
+        else:
+            words.append(w.capitalize())
+    return " ".join(words)
+
+
 def parse_room_label(text: str) -> tuple[str, str] | None:
-    lower = re.sub(r"[^a-z ]", " ", normalize(text).lower())
-    lower = re.sub(r"\s+", " ", lower).strip()
-    hits = [(name, kind) for needle, name, kind in ROOM_NAMES if re.search(rf"\b{needle}", lower)]
+    lower = fold(text)
+    hits = [(name or printed_name(text), kind) for needle, name, kind in ROOM_NAMES if re.search(rf"(?<!\w){re.escape(needle)}", lower)]
     if not hits:
         return None
     kinds = list(dict.fromkeys(k for _, k in hits))
-    words = [w for w in lower.split() if len(w) > 2 and w not in {"by", "ft", "feet", "inch", "sqm"}]  # drop "x", units
-    if len(kinds) > 1 and len(words) <= 6:  # "Living Room and Kitchen": one open space, its own name
-        return " ".join(words).title().replace(" And ", " and "), kinds[0]
+    if len(kinds) > 1 and len(lower.split()) <= 6:  # "Living Room and Kitchen", "Séjour / Cuisine": one open space, its own name
+        return printed_name(text), kinds[0]
     return hits[0]
 
 
@@ -549,6 +634,45 @@ def measurements_from_boxes(boxes: list[OcrBox], warnings: list[str] | None = No
     if boxes and not any(m.pair or m.area_m2 for m in found):
         warnings.append("OCR read text but no printed room dimensions or areas.")
     return found, warnings
+
+
+# ── Unitless dimension lines ───────────────────────────────────────────────────────────────
+
+_BARE_NUMBER = re.compile(r"^\s*(\d{2,6}(?:[.,]\d+)?)\s*$")
+LINE_UNITS = (("mm", 0.001), ("cm", 0.01), ("m", 1.0))
+TYPICAL_PLAN_WIDTH_M = 20.0  # what a drawing usually spans when nothing printed anchors the unit
+
+
+def bare_number(text: str | None) -> float | None:
+    """A dimension written without its unit ("3963", "22424", "4,20"): the number, else None."""
+    m = _BARE_NUMBER.match(text or "")
+    return float(m[1].replace(",", ".")) if m else None
+
+
+def resolve_line_units(refs: list[dict], printed: dict, image_width_px: float) -> str | None:
+    """Give unitless dimension lines (refs with "printed_value" and "length_px") the unit the drawing agrees on.
+
+    One unit for the whole drawing: the one whose scale matches the printed areas / room sizes (calibrate());
+    without those, the one under which the drawing spans a plausible building (geometric consistency between
+    the lines is unit-independent, so it cannot choose). Updates each ref's mpp and label; returns the unit."""
+    bare = [r for r in refs if r.get("printed_value") and r.get("length_px")]
+    if not bare:
+        return None
+    anchor = printed.get("meters_per_pixel") or printed.get("area_mpp")
+
+    def cost(factor: float) -> float:
+        mpps = np.array([r["printed_value"] * factor / r["length_px"] for r in bare])
+        if anchor:
+            return float(np.median(np.abs(np.log(mpps / anchor))))
+        return abs(float(np.log(np.median(mpps) * image_width_px / TYPICAL_PLAN_WIDTH_M)))
+
+    unit, factor = min(LINE_UNITS, key=lambda u: cost(u[1]))
+    for r in bare:
+        metres = r["printed_value"] * factor
+        r["mpp"] = metres / r["length_px"]
+        r["label"] = f"Dimension {r['printed_value']:g} ({unit}) = {metres:.2f} m"
+    logger.info("Unitless dimension lines read as %s (%d lines, anchor %s)", unit, len(bare), "printed sizes" if anchor else "plan size")
+    return unit
 
 
 # ── Scale ──────────────────────────────────────────────────────────────────────────────────

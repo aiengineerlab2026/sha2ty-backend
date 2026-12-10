@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+import shapely
 from shapely import make_valid, polygonize, unary_union
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import polylabel, split
@@ -423,21 +424,19 @@ def _line_support(cut, straight, axis: str) -> float:
     if straight is None:
         return 0.0
     mask = straight[1] if axis == "x" else straight[0]  # vertical cut ↔ vertical hairlines
-    near = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    near = _dilated(mask)
+    h, w = near.shape
+    # The same samples as before (every ~2 px along each part of the cut), taken once with numpy.
+    parts = [seg for seg in getattr(cut, "geoms", [cut]) if seg.length > 0]
+    if not parts:
+        return 0.0
+    xy = np.vstack([shapely.get_coordinates(shapely.line_interpolate_point(seg, np.linspace(0, 1, max(2, int(seg.length // 2))), normalized=True)) for seg in parts])
+    shift = np.array([1.0, 0.0]) if axis == "x" else np.array([0.0, 1.0])
 
     def cover(offset: float) -> float:
-        h, w = near.shape
-        hits = total = 0
-        for seg in getattr(cut, "geoms", [cut]):
-            if seg.length <= 0:
-                continue
-            for t in np.linspace(0, 1, max(2, int(seg.length // 2))):
-                p = seg.interpolate(t, normalized=True)
-                xi = int(round(p.x + (offset if axis == "x" else 0)))
-                yi = int(round(p.y + (offset if axis == "y" else 0)))
-                total += 1
-                hits += bool(0 <= xi < w and 0 <= yi < h and near[yi, xi])
-        return hits / total if total else 0.0
+        xi, yi = np.round(xy + shift * offset).astype(int).T
+        inside = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+        return float(near[yi[inside], xi[inside]].sum()) / len(xy)
 
     on = cover(0)
     if on < 0.3:
@@ -445,6 +444,15 @@ def _line_support(cut, straight, axis: str) -> float:
     before = max(cover(-d) for d in range(5, 26, 2))
     after = max(cover(d) for d in range(5, 26, 2))
     return 0.0 if min(before, after) > on * 0.6 else on
+
+
+_DILATED: list = [None, None]  # (mask, its dilation): segment() asks about the same mask for every candidate cut
+
+
+def _dilated(mask: np.ndarray) -> np.ndarray:
+    if _DILATED[0] is not mask:
+        _DILATED[:] = [mask, cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0]
+    return _DILATED[1]
 
 
 def _adjacency(rooms: list[dict], openings, thickness: float) -> list[dict]:

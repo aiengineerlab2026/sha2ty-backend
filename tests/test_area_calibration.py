@@ -129,6 +129,6 @@ def test_areas_the_model_read_reach_zones_ocr_missed():
     areas_from_analysis(zones, PlanAnalysis(rooms=rooms, image=ImageSize(width=w, height=h)), (w, h))
     by_name = {z["name"]: z for z in zones}
     assert by_name["Living Room"]["printed_area_m2"] == 25.12 and by_name["Living Room"]["area_source"] == "vision"
-    assert by_name["Dining"]["printed_area_m2"] == 15.56 and "printed_area_m2" not in by_name["Room"]
+    assert by_name["Dining"]["printed_area_m2"] == 15.56 and "printed_area_m2" not in by_name["Garden"]
     areas = _areas(zones, calibrate(zones)["meters_per_pixel"])
     assert abs(areas["Kitchen"] - 8.47) / 8.47 <= 0.05  # calibrated by the other two rooms
