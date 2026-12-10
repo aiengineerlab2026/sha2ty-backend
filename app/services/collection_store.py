@@ -39,6 +39,8 @@ class CollectionStore:
         except httpx.HTTPError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Could not {what}.") from exc
         text = response.text
+        if "room_collection_copies" in text and ("does not exist" in text or "schema cache" in text or "PGRST205" in text):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Room copies are not set up yet: run backend/supabase/room_collection_copies.sql.")
         if "room_collection" in text and ("does not exist" in text or "schema cache" in text or "PGRST205" in text):
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Room collections are not set up yet: run backend/supabase/room_collections.sql.")
         # A column the database does not have yet: the newer migration was not run.
@@ -96,6 +98,43 @@ class CollectionStore:
         if not ids:
             return []
         return await self._call("GET", f"models?id=in.({','.join(ids)})&select=id,vendor_id,status,glb_url,vendors(platform)", "check the furniture")
+
+    # ---- customers' copies (supabase/room_collection_copies.sql): one per user and collection ----
+
+    async def copy(self, user_id: str, collection_id: UUID) -> dict[str, Any] | None:
+        rows = await self._call("GET", f"room_collection_copies?user_id=eq.{user_id}&source_collection_id=eq.{collection_id}&select=*", "load your room")
+        return rows[0] if rows else None
+
+    async def copy_for_plan(self, user_id: str, plan_id: str) -> dict[str, Any] | None:
+        rows = await self._call("GET", f"room_collection_copies?user_id=eq.{user_id}&plan_id=eq.{plan_id}&select=*", "load your room")
+        return rows[0] if rows else None
+
+    async def claim_copy(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Insert the (user, collection) row; None when it already exists (the unique key decides, never a race)."""
+        headers = {**service_headers(self.settings), "Prefer": "return=representation,resolution=ignore-duplicates"}
+        try:
+            response = await self.client.post(f"{self.base}/room_collection_copies?on_conflict=user_id,source_collection_id", headers=headers, json=row)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not prepare your room.") from exc
+        if "room_collection_copies" in response.text and ("does not exist" in response.text or "PGRST205" in response.text):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Room copies are not set up yet: run backend/supabase/room_collection_copies.sql.")
+        if response.status_code == 409 or "23505" in response.text:
+            return None
+        if response.status_code >= 400:
+            logger.warning("Supabase refused to claim a room copy (%s): %s", response.status_code, response.text[:400])
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not prepare your room.")
+        rows = response.json() if response.content else []
+        return rows[0] if rows else None
+
+    async def take_copy(self, row: dict[str, Any]) -> bool:
+        """Take over a stale claim: only if nobody touched it since it was read (its updated_at), so one request wins."""
+        stamp = str(row.get("updated_at")).replace("+", "%2B")
+        rows = await self._call("PATCH", f"room_collection_copies?id=eq.{row['id']}&updated_at=eq.{stamp}", "prepare your room", json={"updated_at": _now()})
+        return bool(rows)
+
+    async def update_copy(self, copy_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        rows = await self._call("PATCH", f"room_collection_copies?id=eq.{copy_id}", "save your room", json={**fields, "updated_at": _now()})
+        return rows[0] if rows else {}
 
     # ---- room generation jobs (supabase/room_generation.sql) ----
 

@@ -19,6 +19,7 @@ Photos and cut-outs are private: stored in private storage and shown only throug
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import logging
 import uuid
@@ -31,7 +32,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.api.collections import Plans, Store, User
+from app.api.collections import Admin, Plans, Store, User
 from app.core.config import get_settings
 from app.services import generator_setting, private_files, room_scene, vision
 from app.services.cdn import CdnError
@@ -107,19 +108,19 @@ def _view(job: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def _owned_collection(store, collection_id: UUID, user_id: str) -> dict[str, Any]:
-    c = await store.get(collection_id)
-    if str(c["owner_id"]) != user_id:
+async def _owned_collection(store, collection_id: UUID, user_id: str, admin: bool = False) -> dict[str, Any]:
+    """Furnishing an original collection: admins only (customers change their own copy in the planner)."""
+    if not admin:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")
-    return c
+    return await store.get(collection_id)
 
 
 # ---- 1. analysis ----
 
 @router.post("/{collection_id}/jobs/room-photo", status_code=status.HTTP_201_CREATED)
-async def analyse_room_photo(collection_id: UUID, request: Request, user_id: User, store: Store, photo: Annotated[UploadFile, File()]) -> dict[str, Any]:
+async def analyse_room_photo(collection_id: UUID, request: Request, user_id: User, admin: Admin, store: Store, photo: Annotated[UploadFile, File()]) -> dict[str, Any]:
     """Read a furnished room photo into its pieces (one vision call); nothing is generated until confirmed."""
-    c = await _owned_collection(store, collection_id, user_id)
+    c = await _owned_collection(store, collection_id, user_id, admin)
     data = await photo.read(MAX_PHOTO + 1)
     kind = _photo(data)
     settings = get_settings()
@@ -130,7 +131,16 @@ async def analyse_room_photo(collection_id: UUID, request: Request, user_id: Use
     await run_in_threadpool(_put, request, job["id"], "photo", data, kind)
     content = [{"type": "input_text", "text": room_scene.PROMPT + f"\nThe room is a {c.get('room_type', 'living_room').replace('_', ' ')}."},
                {"type": "input_image", "image_url": f"data:{kind};base64,{base64.b64encode(data).decode('ascii')}"}]
-    scene = room_scene.parse(await vision.ask_json(content, room_scene.schema(), "room_scene", settings, vision.client_for(request.app.state, model), model))
+    # The same photo, room type, prompt and model → the reading from vision_cache: no second model call.
+    db = request.app.state.auth_http
+    key = hashlib.sha256(data + f"|{content[0]['text']}|{model}".encode()).hexdigest()
+    hit = await vision.cache_get(settings, db, key)
+    scene = room_scene.parse(hit.get("text") if hit else None)
+    if scene is None or not scene.objects:
+        answer = await vision.ask_json(content, room_scene.schema(), "room_scene", settings, vision.client_for(request.app.state, model), model)
+        scene = room_scene.parse(answer)
+        if scene and scene.objects:  # only a useful reading is kept: a failed one is retried next time
+            await vision.cache_put(settings, db, key, "room_scene", model, {"text": answer})
     if scene is None or not scene.objects:
         await store.update_job(UUID(job["id"]), {"status": "failed", "error": "No furniture could be read in this photo."})
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No furniture could be read in this photo. Try a brighter photo showing the whole room.")
@@ -144,10 +154,10 @@ async def analyse_room_photo(collection_id: UUID, request: Request, user_id: Use
 
 
 @router.post("/{collection_id}/jobs/furniture-photos", status_code=status.HTTP_201_CREATED)
-async def furniture_photos(collection_id: UUID, request: Request, user_id: User, store: Store, photos: Annotated[list[UploadFile], File()],
+async def furniture_photos(collection_id: UUID, request: Request, user_id: User, admin: Admin, store: Store, photos: Annotated[list[UploadFile], File()],
                            names: Annotated[list[str] | None, Form()] = None) -> dict[str, Any]:
     """One piece per photo, laid side by side along the back wall (sizes come from each generation's reading)."""
-    c = await _owned_collection(store, collection_id, user_id)
+    c = await _owned_collection(store, collection_id, user_id, admin)
     if not photos or len(photos) > 20:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add 1 to 20 furniture photos.")
     files = [(await p.read(MAX_PHOTO + 1)) for p in photos]
@@ -169,8 +179,8 @@ async def furniture_photos(collection_id: UUID, request: Request, user_id: User,
 
 
 @router.get("/{collection_id}/jobs")
-async def collection_jobs(collection_id: UUID, user_id: User, store: Store) -> dict[str, Any]:
-    await _owned_collection(store, collection_id, user_id)
+async def collection_jobs(collection_id: UUID, user_id: User, admin: Admin, store: Store) -> dict[str, Any]:
+    await _owned_collection(store, collection_id, user_id, admin)
     return {"jobs": await store.jobs_for(collection_id, user_id)}
 
 
@@ -433,7 +443,7 @@ def _glb_size(data: bytes) -> tuple[float, float, float] | None:
 
 
 @router.post("/{collection_id}/glb", status_code=status.HTTP_201_CREATED)
-async def add_glb(collection_id: UUID, request: Request, user_id: User, store: Store, plan_store: Plans, file: Annotated[UploadFile, File()],
+async def add_glb(collection_id: UUID, request: Request, user_id: User, admin: Admin, store: Store, plan_store: Plans, file: Annotated[UploadFile, File()],
                   title: Annotated[str, Form(max_length=200)] = "", category: Annotated[str, Form(max_length=40)] = "furniture",
                   width_m: Annotated[float | None, Form(gt=0, le=20)] = None, height_m: Annotated[float | None, Form(gt=0, le=20)] = None,
                   depth_m: Annotated[float | None, Form(gt=0, le=20)] = None,
@@ -441,7 +451,7 @@ async def add_glb(collection_id: UUID, request: Request, user_id: User, store: S
                   place: Annotated[bool, Form()] = True) -> dict[str, Any]:
     """A GLB of one piece: refused when unreadable or empty; its checks (parts, fused or incomplete geometry) are kept
     with it and shown, never hidden. Sized from the file unless sizes are given (then the planner fits it to them)."""
-    c = await _owned_collection(store, collection_id, user_id)
+    c = await _owned_collection(store, collection_id, user_id, admin)
     data = await file.read(MAX_GLB + 1)
     if len(data) > MAX_GLB or not data.startswith(b"glTF"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Upload a .glb file (binary glTF) of at most 60 MB.")

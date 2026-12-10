@@ -104,7 +104,7 @@ def room(env, monkeypatch):  # noqa: F811
 def test_a_room_photo_becomes_reviewed_generated_and_placed_furniture(room):
     fake, client, cdn, calls = room
     c = client.post("/api/collections", json={"name": "Living room", "room_type": "living_room"}, headers=_admin(ALICE)).json()
-    made = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_as(ALICE))
+    made = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_admin(ALICE))
     assert made.status_code == 201, made.text
     job = made.json()
     assert job["status"] == "review" and not calls["generate"]  # nothing generated before the review
@@ -143,7 +143,7 @@ def test_a_room_photo_becomes_reviewed_generated_and_placed_furniture(room):
     assert "room-side" in after and after["room-lamp"]["support_id"] == "room-side"  # now on its table
     assert after["room-sofa"]["modelId"] == placed["room-sofa"]["modelId"]  # finished pieces are not made again
     # The room saves as a collection version (its scene passes the checks).
-    assert client.post(f"/api/collections/{c['id']}/versions", json={}, headers=_as(ALICE)).status_code == 201
+    assert client.post(f"/api/collections/{c['id']}/versions", json={}, headers=_admin(ALICE)).status_code == 201
 
 
 def test_someone_else_cannot_see_or_drive_a_job(room):
@@ -151,7 +151,7 @@ def test_someone_else_cannot_see_or_drive_a_job(room):
     from tests.test_designs import BOB
 
     c = client.post("/api/collections", json={"name": "Salon", "room_type": "salon"}, headers=_admin(ALICE)).json()
-    job = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_as(ALICE)).json()
+    job = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_admin(ALICE)).json()
     assert client.get(f"/api/collections/jobs/{job['id']}", headers=_as(BOB)).status_code == 404
     assert client.post(f"/api/collections/jobs/{job['id']}/confirm", headers=_as(BOB)).status_code == 404
     assert client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_as(BOB)).status_code == 404
@@ -165,6 +165,22 @@ def test_more_pieces_than_tries_left_is_refused_before_generating(room, monkeypa
 
     monkeypatch.setattr(jobs, "generation_usage", usage)
     c = client.post("/api/collections", json={"name": "Bedroom", "room_type": "bedroom"}, headers=_admin(ALICE)).json()
-    job = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_as(ALICE)).json()
+    job = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_admin(ALICE)).json()
     r = client.post(f"/api/collections/jobs/{job['id']}/confirm", headers=_as(ALICE))
     assert r.status_code == 429 and not calls["generate"]
+
+
+def test_the_same_room_photo_is_read_once(room, monkeypatch):
+    fake, client, _, _ = room
+    asked = []
+
+    async def ask(*_):
+        asked.append(1)
+        return json.dumps(READING)
+
+    monkeypatch.setattr(vision, "ask_json", ask)
+    c = client.post("/api/collections", json={"name": "Cairo", "room_type": "living_room"}, headers=_admin(ALICE)).json()
+    for _ in range(2):
+        made = client.post(f"/api/collections/{c['id']}/jobs/room-photo", files={"photo": ("room.jpg", _jpeg(), "image/jpeg")}, headers=_admin(ALICE))
+        assert made.status_code == 201, made.text
+    assert len(asked) == 1 and len(fake.tables["vision_cache"]) == 1

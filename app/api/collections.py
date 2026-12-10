@@ -2,15 +2,17 @@
 
 A collection's room is a floor plan its creator edits in the planner; saving snapshots that plan into an immutable
 version (the scene). Anyone may read a published public collection (its published version); everything else is the
-owner's. Only approved vendors (with their own or the platform's models) and admins publish. Customers customise a
-collection into their own floor plan and room design: the catalogue collection never changes."""
+owner's. Only admins create, edit, publish and delete collections. Customers (users and vendors) customise a published
+collection into one private copy of theirs (room_collection_copies: one floor plan and one room design per user and
+collection, made once even under concurrent clicks): the catalogue collection never changes."""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 
 from app.api.admin import token_valid
 from app.api.designs import _create, designs, own_file, plan_kind, snapshot, validated
@@ -78,11 +80,11 @@ def _readable_version(c: dict[str, Any], user_id: str | None, admin: bool) -> st
     return None
 
 
-async def _owned(store: CollectionStore, collection_id: UUID, user_id: str) -> dict[str, Any]:
-    c = await store.get(collection_id)
-    if str(c["owner_id"]) != user_id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")  # never confirm someone else's exists
-    return c
+async def _managed(store: CollectionStore, collection_id: UUID, admin: bool) -> dict[str, Any]:
+    """An original collection, for an admin to change. Anyone else: not found (never confirm a draft exists)."""
+    if not admin:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")
+    return await store.get(collection_id)
 
 
 @router.get("")
@@ -117,7 +119,7 @@ async def create_collection(body: CreateCollectionBody, user_id: User, admin: Ad
     plan = await plan_store.insert_plan({"owner_id": user_id, "name": body.name, "source": "image" if body.geometry is not None else "dimensions", "geometry": geometry, "items": [], "warnings": []})
     vendor = await store.vendor_status(user_id)
     return await store.insert({
-        "owner_id": user_id, "vendor_id": user_id if vendor == "approved" else None, "made_by": "vendor" if vendor == "approved" else "customer",
+        "owner_id": user_id, "vendor_id": user_id if vendor == "approved" else None, "made_by": "admin",
         "name": body.name, "room_type": body.room_type, "description": body.description,
         "room": {"width": round(w, 2), "depth": round(d, 2), "height": round(h, 2)}, "plan_id": plan["id"],
         "visibility": "private", "status": "draft", "version_count": 0, "reference_images": [],
@@ -128,18 +130,24 @@ async def create_collection(body: CreateCollectionBody, user_id: User, admin: Ad
 async def get_collection(collection_id: UUID, user_id: MaybeUser, admin: Admin, store: Store) -> dict[str, Any]:
     c = await store.get(collection_id)
     version_id = _readable_version(c, user_id, admin)
-    if version_id is None and not (user_id and str(c["owner_id"]) == user_id):
+    if version_id is None and not admin:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")
     version = await store.version(version_id) if version_id else None
-    owner = bool(user_id and str(c["owner_id"]) == user_id)
     scene = (version or {}).get("scene") or {"items": [], "geometry": {}}
-    shown = c if owner or admin else {k: v for k, v in c.items() if k not in ("plan_id", "current_version_id")}
-    return {**shown, "version": version, "inventory": inventory(scene), "can_edit": owner}
+    shown = c if admin else {k: v for k, v in c.items() if k not in ("plan_id", "current_version_id")}
+    try:
+        copy = await store.copy(user_id, collection_id) if user_id else None
+    except HTTPException as exc:  # room_collection_copies.sql not run yet: the page still opens
+        if exc.status_code != status.HTTP_503_SERVICE_UNAVAILABLE:
+            raise
+        copy = None
+    my_copy = {"plan_id": copy["plan_id"], "design_id": copy["design_id"]} if copy and copy.get("plan_id") and copy.get("design_id") else None
+    return {**shown, "version": version, "inventory": inventory(scene), "can_edit": admin, "my_copy": my_copy}
 
 
 @router.patch("/{collection_id}")
-async def update_collection(collection_id: UUID, body: UpdateCollectionBody, user_id: User, store: Store) -> dict[str, Any]:
-    await _owned(store, collection_id, user_id)
+async def update_collection(collection_id: UUID, body: UpdateCollectionBody, user_id: User, admin: Admin, store: Store) -> dict[str, Any]:
+    await _managed(store, collection_id, admin)
     fields = body.model_dump(exclude_none=True)
     # The room's photos (its product page): only the owner's own uploads.
     for url in [*(fields.get("reference_images") or []), *([fields["thumbnail_url"]] if fields.get("thumbnail_url") else [])]:
@@ -150,20 +158,20 @@ async def update_collection(collection_id: UUID, body: UpdateCollectionBody, use
 
 
 @router.get("/{collection_id}/versions")
-async def collection_versions(collection_id: UUID, user_id: User, store: Store) -> dict[str, Any]:
-    await _owned(store, collection_id, user_id)
+async def collection_versions(collection_id: UUID, user_id: User, admin: Admin, store: Store) -> dict[str, Any]:
+    await _managed(store, collection_id, admin)
     return {"versions": await store.versions(collection_id)}
 
 
 @router.post("/{collection_id}/versions", status_code=status.HTTP_201_CREATED)
-async def save_version(collection_id: UUID, body: SaveCollectionVersionBody, user_id: User, store: Store, plan_store: Plans) -> dict[str, Any]:
+async def save_version(collection_id: UUID, body: SaveCollectionVersionBody, user_id: User, admin: Admin, store: Store, plan_store: Plans) -> dict[str, Any]:
     """The working plan as it is now becomes the collection's next version (its scene)."""
-    c = await _owned(store, collection_id, user_id)
+    c = await _managed(store, collection_id, admin)
     if body.expected_version is not None and body.expected_version != c["version_count"]:
         raise HTTPException(status.HTTP_409_CONFLICT, "This collection was saved elsewhere meanwhile: reload it before saving.")
     if not c.get("plan_id"):
         raise HTTPException(status.HTTP_409_CONFLICT, "This collection's room was deleted.")
-    scene = snapshot(await plan_store.get_plan(str(c["plan_id"]), user_id)).model_dump(mode="json")
+    scene = snapshot(await plan_store.get_plan(str(c["plan_id"]), str(c["owner_id"]))).model_dump(mode="json")
     errors = scene_errors(scene)
     if errors:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, " ".join(errors[:5]))
@@ -192,14 +200,9 @@ async def _publishable(store: CollectionStore, c: dict[str, Any], scene: dict[st
 
 @router.post("/{collection_id}/publish")
 async def publish(collection_id: UUID, body: PublishBody, user_id: MaybeUser, admin: Admin, store: Store) -> dict[str, Any]:
-    c = await store.get(collection_id)
-    owner = bool(user_id and str(c["owner_id"]) == user_id)
-    if not admin and not owner:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")
+    c = await _managed(store, collection_id, admin)
     if body.visibility == "private":
         return await store.update(collection_id, {"visibility": "private", "status": "draft"})
-    if not admin and (await store.vendor_status(user_id or "")) != "approved":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only approved vendors and admins publish collections.")
     if not c.get("current_version_id"):
         raise HTTPException(status.HTTP_409_CONFLICT, "Save the room first.")
     scene = (await store.version(c["current_version_id"]))["scene"]
@@ -208,32 +211,90 @@ async def publish(collection_id: UUID, body: PublishBody, user_id: MaybeUser, ad
     errors = await _publishable(store, c, scene, admin)
     if errors:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, " ".join(errors[:5]))
-    return await store.update(collection_id, {"visibility": "public", "status": "published", "published_version_id": c["current_version_id"], **({"made_by": "admin"} if admin and not owner else {})})
+    return await store.update(collection_id, {"visibility": "public", "status": "published", "published_version_id": c["current_version_id"], "made_by": "admin"})
+
+
+# A claim older than this with no plan or design yet is a request that died half way: the next one takes it over.
+STALE_CLAIM = timedelta(seconds=60)
+
+
+def _stale(row: dict[str, Any]) -> bool:
+    try:
+        at = datetime.fromisoformat(str(row.get("updated_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return datetime.now(timezone.utc) - (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) > STALE_CLAIM
+
+
+async def _alive(copy: dict[str, Any], user_id: str, plan_store: PlanStore, design_store: DesignStore) -> dict[str, Any]:
+    """The copy with any plan or design the customer deleted cleared (so it is made again, the rest kept)."""
+    plan_id, design_id = copy.get("plan_id"), copy.get("design_id")
+    if plan_id:
+        try:
+            await plan_store.get_plan(str(plan_id), user_id)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_404_NOT_FOUND:
+                raise
+            plan_id = design_id = None  # the design shows that plan: both are made again
+    if design_id:
+        try:
+            await design_store.get_design(UUID(str(design_id)), user_id)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_404_NOT_FOUND:
+                raise
+            design_id = None
+    return {**copy, "plan_id": plan_id, "design_id": design_id}
 
 
 @router.post("/{collection_id}/customise", status_code=status.HTTP_201_CREATED)
-async def customise(collection_id: UUID, body: CustomiseBody, user_id: User, store: Store, plan_store: Plans, design_store: Designs) -> dict[str, Any]:
-    """The customer's own copy: the room and its furniture as a new floor plan of theirs, and a room design (My
-    designs, requests, mobile AR) whose first version is that arrangement."""
+async def customise(collection_id: UUID, body: CustomiseBody, response: Response, user_id: User, store: Store, plan_store: Plans, design_store: Designs) -> dict[str, Any]:
+    """The customer's one private copy: the room and its furniture as a floor plan of theirs, and a room design (My
+    designs, requests, mobile AR) whose first version is that arrangement. Idempotent: the (user, collection) row is
+    claimed first under a unique key, so double clicks and concurrent requests get the same copy (200), never a
+    second one. An admin's later publish never touches it."""
     c = await store.get(collection_id)
     version_id = _readable_version(c, user_id, False)
+    existing = await store.copy(user_id, collection_id)
+    if version_id is None and existing is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")
+    mine = False
+    if existing is None:
+        claimed = await store.claim_copy({"user_id": user_id, "source_collection_id": str(collection_id), "source_version_id": version_id})
+        mine = claimed is not None
+        existing = claimed or await store.copy(user_id, collection_id)
+        if existing is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Your room is being prepared: try again in a moment.")
+    copy = await _alive(existing, user_id, plan_store, design_store)
+    if copy["plan_id"] and copy["design_id"]:
+        response.status_code = status.HTTP_200_OK
+        return {"plan_id": copy["plan_id"], "design_id": copy["design_id"], "collection_id": str(collection_id), "version_id": copy.get("source_version_id"), "existing": True}
+    if not mine:
+        # Another request may still be building it: wait. A claim left half made (a request that died, or a plan the
+        # customer deleted) is taken over once it is stale, by its timestamp, so only one request rebuilds it.
+        if not _stale(existing) or not await store.take_copy(existing):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Your room is being prepared: try again in a moment.")
     if version_id is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found.")
     scene = (await store.version(version_id))["scene"]
     title = body.title.strip() or c["name"]
-    plan = await plan_store.insert_plan({
-        "owner_id": user_id, "name": title, "source": scene.get("source") or "dimensions", "source_image_url": scene.get("source_image_url"),
-        "geometry": {**(scene.get("geometry") or {}), "room_set": True}, "items": scene.get("items") or [], "camera": scene.get("camera"), "warnings": scene.get("warnings") or [],
-    })
+    plan_id = copy["plan_id"]
+    if not plan_id:
+        plan = await plan_store.insert_plan({
+            "owner_id": user_id, "name": title, "source": scene.get("source") or "dimensions", "source_image_url": scene.get("source_image_url"),
+            "geometry": {**(scene.get("geometry") or {}), "room_set": True}, "items": scene.get("items") or [], "camera": scene.get("camera"), "warnings": scene.get("warnings") or [],
+        })
+        plan_id = plan["id"]
+        await store.update_copy(existing["id"], {"plan_id": plan_id, "design_id": None, "source_version_id": version_id})
+    else:
+        plan = await plan_store.get_plan(str(plan_id), user_id)
     snap = snapshot(plan)
     data = validated({"schema": "sha2ty.design/1", "kind": plan_kind(snap), "plan": snap.model_dump(mode="json")})
-    design = await _create(design_store, user_id, {"kind": data["kind"], "title": title, "plan_id": str(plan["id"])}, data, f"From the collection “{c['name']}”")
-    return {"plan_id": plan["id"], "design_id": design["id"], "collection_id": str(collection_id), "version_id": version_id}
+    design = await _create(design_store, user_id, {"kind": data["kind"], "title": title, "plan_id": str(plan_id)}, data, f"From the collection “{c['name']}”")
+    await store.update_copy(existing["id"], {"design_id": design["id"]})
+    return {"plan_id": plan_id, "design_id": design["id"], "collection_id": str(collection_id), "version_id": version_id, "existing": False}
 
 
 @router.delete("/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_collection(collection_id: UUID, user_id: User, store: Store) -> None:
-    from datetime import datetime, timezone
-
-    await _owned(store, collection_id, user_id)
+async def delete_collection(collection_id: UUID, user_id: User, admin: Admin, store: Store) -> None:
+    await _managed(store, collection_id, admin)
     await store.update(collection_id, {"deleted_at": datetime.now(timezone.utc).isoformat(), "visibility": "private", "status": "draft"})
