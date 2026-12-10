@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/plans", tags=["plans"])
 # saving, listing, loading and exporting plans require a signed-in user.
 ALLOWED = {"image/png", "image/jpeg", "image/jpg"}
 # Bump when the conversion changes (walls, rooms, scale, geometry): cached plans from older code are not reused.
-PLAN_CACHE_VERSION = f"plan-3d-v1/{SCHEMA_VERSION}"
+PLAN_CACHE_VERSION = f"plan-3d-v2/{SCHEMA_VERSION}"  # v2: printed areas calibrate the scale
 
 
 class DimensionsBody(BaseModel):

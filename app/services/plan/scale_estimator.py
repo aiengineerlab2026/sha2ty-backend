@@ -1,7 +1,7 @@
 """Plan scale from every reference available; never returns without one.
 
-Priority: written dimensions (OCR or read by the vision model: room sizes via dimension_ocr.calibrate,
-dimension lines) → door openings → standard furniture → the model's room estimates → a labelled
+Priority: confirmed by the user (plans.py) → written lengths (room sizes, dimension lines) → printed room
+areas (both via dimension_ocr.calibrate) → door openings → standard furniture → the model's room estimates → a labelled
 low-confidence heuristic (wall thickness). References come from analysis_guidance.py. Every reference gives one metres-per-pixel
 candidate; outliers are dropped with a weighted median/MAD test and the weighted median of the
 rest is the scale. Doors outweigh furniture (architecture is drawn more consistently).
@@ -83,14 +83,31 @@ def estimate_scale(printed: dict, refs: list[dict], thickness_px: float) -> dict
     """`printed` is calibrate()'s result; refs = GPT reading + doors + furniture."""
     scale = {**printed, "references": [], "estimated": False}
     strong_ocr = bool(printed.get("meters_per_pixel")) and printed.get("confidence", 0) >= PRINTED_MIN_CONFIDENCE
-    has_lines = any(r["source"] == "annotation" for r in refs)
-    if strong_ocr and not has_lines:
-        scale["source"] = "printed dimensions"
+    lines = [r for r in refs if r["source"] == "annotation"]
+    weak = [r for r in refs if r["source"] != "annotation"]
+    printed_label = "Printed room areas" if printed.get("source") == "printed areas" else "Printed room dimensions"
+    if strong_ocr:
+        # Written measurements decide. Doors, furniture and estimates are listed for the record but never vote:
+        # five 0.8 m door guesses must not outweigh the sizes printed on the plan.
+        mpp = printed["meters_per_pixel"]
+        for r in weak:
+            r["inlier"] = False
+        mine = {"source": "printed", "label": printed_label, "mpp": mpp, "weight": 3.0, "inlier": True}
+        if lines:
+            found = robust_scale([*lines, mine])
+            if found and mine["inlier"]:
+                mpp = found[0]
+            else:
+                scale["conflict"] = True
+                scale["confidence"] = min(scale.get("confidence", 0.5), 0.5)
+                scale["warnings"] = [*scale.get("warnings", []), "Dimension lines disagree with the printed room measurements. Check the plan's scale."]
+        scale.update(meters_per_pixel=mpp, source=printed.get("source") or "printed dimensions", references=[mine, *lines, *weak])
+        if lines and mine["inlier"]:
+            scale["source"] += " + dimension lines"
         return scale
-    if not strong_ocr:
-        scale["uniform"] = True  # one isotropic estimate; a stretched scan can't be told from references
-    if printed.get("meters_per_pixel"):  # OCR'd printed sizes: the strongest single reference
-        refs = [*refs, {"source": "printed", "label": "Printed room dimensions (OCR)", "mpp": printed["meters_per_pixel"], "weight": 3.0 if strong_ocr else 2.0}]
+    scale["uniform"] = True  # one isotropic estimate; a stretched scan can't be told from references
+    if printed.get("meters_per_pixel"):  # weak printed reading: still the strongest single reference
+        refs = [*refs, {"source": "printed", "label": printed_label, "mpp": printed["meters_per_pixel"], "weight": 2.0}]
     found = robust_scale(refs)
     if found:
         mpp, inliers = found

@@ -17,7 +17,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from app.schemas.plan_analysis import PlanAnalysis
-from app.services.plan.analysis_guidance import KIND, NAME
+from app.services.plan.analysis_guidance import KIND, NAME, vision_area
 from app.services.plan.room_segmenter import Segmentation, _chords
 from app.services.plan.wall_detector import Opening, WallSegment
 
@@ -95,6 +95,7 @@ def segment_from_analysis(
                 "id": f"{rid}z1", "room_id": rid, "name": NAME[room.type], "kind": kind, "polygon": coords, "label_point": label_point,
                 "boundary": "vision", "label_index": None, "boundary_support": 1.0, "dims_m": dims, "dims_text": room.dimension_text if dims else None,
                 "dims_uncertain": False, "measure_px": _chords(mask), "vision_id": room.id,
+                **({"printed_area_m2": round(a["area_m2"], 3), "area_text": a["area_text"], "area_source": "vision"} if (a := vision_area(room)) else {}),
             }
         )
         rooms.append(

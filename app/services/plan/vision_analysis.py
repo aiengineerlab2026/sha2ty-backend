@@ -24,18 +24,28 @@ from app.schemas.plan_analysis import ImageSize, LlmPlan, PlanAnalysis
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "plan-analysis-v3"  # bump when PROMPT or the schema changes: it invalidates the cache (v3: structure only)
+SCHEMA_VERSION = "plan-analysis-v4"  # bump when PROMPT or the schema changes: it invalidates the cache (v4: printed areas)
 SNAP = 0.012  # normalised distance under which wall ends are the same corner
 PROMPT = """You are an architect reading a 2D floor plan image. Describe the apartment's STRUCTURE as JSON:
 rooms, walls, doors, windows and balconies only.
 
 Coordinates: normalised to the image, origin top-left, x to the right, y downwards, 0..1. Never pixels or metres.
 
-rooms: every enclosed or open space (living, kitchen, dining, bedroom, bathroom, hall, balcony, closet, ...).
-  An open living/kitchen area without a separating wall is still two rooms in one space: list both and put
-  each in the other's connects_to. A balcony/terrace lies OUTSIDE the apartment's exterior wall.
-  If a size is written on the plan, copy it to dimension_text, convert to metres and set dimension_source
-  "annotated". Otherwise give your estimate with "inferred", or null with "unknown".
+rooms: every enclosed or open space, with its name as printed and its type. Use "garden" for gardens and lawns,
+  "terrace" for terraces and decks, "balcony" for balconies (all outdoor), "stairs" for staircases (circulation,
+  not a room), "hall" for halls and corridors. An open living/kitchen area without a separating wall is still two
+  rooms in one space: list both and put each in the other's connects_to. A balcony/terrace lies OUTSIDE the
+  apartment's exterior wall. The polygon is the room's interior floor, inside its walls.
+  MEASUREMENTS — copy only what is printed; never convert one kind into another:
+  - Width × length (e.g. "4.2 x 3.6", "13'x12'"): copy it to dimension_text exactly, convert to metres in
+    estimated_width_m / estimated_length_m and set dimension_source "annotated". Without one, give your own
+    estimate with "inferred", or null with "unknown".
+  - A floor AREA (e.g. "25.12m²", "25,12 m2", "25.12 sqm", "270 sq ft"): copy it to area_text exactly, put the
+    square metres in area_m2 (1 ft² = 0.0929 m²), area_source "annotated" and area_confidence for how clearly it
+    reads. An area is NOT a length: never put it, or a side derived from it, in estimated_width_m /
+    estimated_length_m, and never set dimension_source "annotated" because of an area. Without a printed area,
+    leave area_m2 null and area_source "unknown".
+  - Attach each measurement to the room whose label it is printed with (inside that room's outline).
 walls: structural walls only (thick lines), as straight segments with both ends. Never furniture, fixture or
   cabinet outlines. Mark exterior walls. A shared wall appears once, with both rooms listed. Include a
   balcony's or terrace's outer edge (railing) as exterior walls. Never invent rooms (e.g. a closet) that
@@ -45,8 +55,9 @@ doors: the opening between its jambs, swing, connected rooms ("outside" for the 
 windows: the segment along its wall.
 furniture: always an empty list. Do not report beds, sofas, tables, chairs, kitchen units, appliances or
   bathroom fixtures: they are not part of the apartment's structure.
-scale_references: only written dimension lines (real_m from the text, "annotated") and interior doors
-  (jamb to jamb, ~0.8 m), as a segment along the measured side.
+scale_references: written wall lengths and dimension lines (real_m from the text, "annotated", the segment
+  between the line's two ticks) and interior doors (jamb to jamb, ~0.8 m, "inferred"), as a segment along the
+  measured side. Never a room area.
 warnings: anything unclear. Return only what you can see; do not invent rooms."""
 
 

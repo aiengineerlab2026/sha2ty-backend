@@ -25,11 +25,12 @@ import numpy as np
 from PIL import Image
 from shapely.geometry import Point, Polygon
 
-from app.services.plan.dimension_ocr import calibrate, measurements_from_boxes, parse_dimension, room_labels, run_ocr
+from app.services.plan.dimension_ocr import calibrate, measurements_from_boxes, parse_area, parse_dimension, room_labels, run_ocr
 from app.services.plan.geometry_builder import DEFAULT_HEIGHT, DEFAULT_THICKNESS, geometry_from_plan
 from app.services.plan.room_segmenter import RoomLabel, segment
 from app.schemas.plan_analysis import PlanAnalysis
 from app.services.plan.analysis_guidance import (
+    areas_from_analysis,
     door_references,
     drop_furniture_walls,
     labels_from_analysis,
@@ -121,7 +122,7 @@ def plan_from_image(
     )
     payload["preview_image"] = _png_data_url(image)
     payload["ocr_measurements"] = [
-        {"text": m.text, "meters": m.meters, "unit": m.unit, "pair": m.pair, "label": m.label, "uncertain": m.uncertain,
+        {"text": m.text, "meters": m.meters, "unit": m.unit, "pair": m.pair, "area_m2": m.area_m2, "label": m.label, "uncertain": m.uncertain,
          "box": [round(m.x, 1), round(m.y, 1), round(m.width, 1), round(m.height, 1)]}
         for m in measurements
     ]
@@ -161,6 +162,7 @@ def plan_from_state(
     else:
         straight = _decode_mask(state.get("straight_lines"), shape)
         seg = segment(shape, walls, openings, thickness, labels, (straight, straight) if straight is not None else None, state.get("zone_lines"))
+        areas_from_analysis(seg.zones, analysis, size)  # printed areas the model read that OCR missed
         state = {**state, "openings_px": [o.as_dict(i) for i, o in enumerate(openings)]}  # balcony windows became doors
     if image is not None and "scale_refs" not in state:
         # Object references and fixtures need the drawing: measured once on upload, carried in the state.
@@ -276,6 +278,11 @@ def _check_zone_sizes(zones: list[dict], mpp: float | None) -> None:
             continue
         w, d = m["width"] * mpp, m["depth"] * mpp
         z["measured_m"] = [round(w, 2), round(d, 2)]
+        if z.get("printed_area_m2") and len(z.get("polygon") or []) >= 3:
+            drawn = Polygon(z["polygon"]).buffer(0).area * mpp * mpp
+            z["area_error"] = round(abs(drawn - z["printed_area_m2"]) / z["printed_area_m2"], 3)
+            if z["area_error"] > 0.15:
+                z["size_check"] = f"{z['name']}: printed {z.get('area_text')} but its drawn outline measures {drawn:.2f} m²"
         if not z.get("dims_m"):
             continue
         a, b = z["dims_m"]
@@ -345,10 +352,13 @@ def _label(l: dict, drawing_unit: str | None = None) -> RoomLabel:
     if l.get("dims_text") and not l.get("dims_m"):
         parsed = parse_dimension(l["dims_text"], drawing_unit)
         l = {**l, "dims_m": [parsed.a, parsed.b] if parsed else None, "dims_uncertain": bool(parsed and parsed.uncertain)}
+    if l.get("area_text") and not l.get("area_m2"):
+        found = parse_area(l["area_text"])
+        l = {**l, "area_m2": found[0] if found else None}
     return RoomLabel(
         name=l["name"], kind=l.get("kind") or "room", x=float(l["x"]), y=float(l["y"]), box=tuple(l.get("box") or (l["x"], l["y"], 1, 1)),
         text=l.get("text") or l["name"], dims_m=tuple(l["dims_m"]) if l.get("dims_m") else None, dims_text=l.get("dims_text"),
-        dims_uncertain=bool(l.get("dims_uncertain")),
+        dims_uncertain=bool(l.get("dims_uncertain")), area_m2=l.get("area_m2"), area_text=l.get("area_text"),
     )
 
 

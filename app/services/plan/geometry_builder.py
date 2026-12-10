@@ -123,6 +123,8 @@ def geometry_from_plan(
             "area_m2": round(Polygon(z["polygon"]).area * s * s, 2),
             # printed = read off the plan by OCR; measured = drawn size × the estimated scale
             "dimension_source": "printed" if z.get("dims_m") else "measured",
+            "area_source": (z.get("area_source") or "printed") if z.get("printed_area_m2") else "calculated",
+            "printed_area_m2": z.get("printed_area_m2"),
             "printed": z.get("dims_text"),
             "confidence": z.get("confidence"),
         }
@@ -137,6 +139,8 @@ def geometry_from_plan(
         xs, zs = [p[0] for p in poly], [p[1] for p in poly]
         own = zones_by_room.get(r["id"], [])
         dims = own[0]["dimensions"] if len(own) == 1 else {"width": max(xs) - min(xs), "length": max(zs) - min(zs)}
+        if len(own) > 1 and all(z.get("printed_area_m2") for z in own):  # an open plan: its printed parts add up
+            dims = {**dims, "printed_area": round(sum(z["printed_area_m2"] for z in own), 3), "area_source": own[0]["area_source"]}
         rooms.append(
             {
                 "id": r["id"],
@@ -148,6 +152,7 @@ def geometry_from_plan(
                 "depth": max(zs) - min(zs),
                 "height": height,
                 "dimensions": dims,
+                "area_m2": round(Polygon(r["polygon"]).buffer(0).area * s * s, 3),  # the outline's own area, never width × length
                 "zones": [z["id"] for z in own],
                 "confidence": r.get("confidence"),
             }
@@ -203,6 +208,10 @@ def _dims(z: dict, s: float) -> dict[str, Any]:
     measured = z.get("measure_px") or {}
     w, d = measured.get("width", 0) * s, measured.get("depth", 0) * s
     out: dict[str, Any] = {"width": round(w, 3), "length": round(d, 3), "measured": [round(w, 3), round(d, 3)]}
+    if z.get("printed_area_m2"):  # a floor area printed on the plan: never turned into a width or length here
+        out["printed_area"] = round(z["printed_area_m2"], 3)
+        out["area_text"] = z.get("area_text")
+        out["area_source"] = z.get("area_source") or "printed"
     if z.get("dims_m"):
         a, b = z["dims_m"]
         # Report printed values in the same orientation as the measured ones.

@@ -18,10 +18,13 @@ from app.schemas.plan_analysis import PlanAnalysis
 from app.services.plan.room_segmenter import RoomLabel
 from app.services.plan.scale_estimator import DOOR_WIDTH_M
 
+# Gardens, terraces and balconies are outdoor ("patio"); stairs are circulation, never a room to furnish.
 KIND = {"living": "living", "kitchen": "kitchen", "dining": "dining", "bedroom": "bedroom", "bathroom": "bathroom", "hall": "hall",
-        "balcony": "patio", "closet": "closet", "laundry": "laundry", "office": "room", "other": "room"}
+        "balcony": "patio", "terrace": "patio", "garden": "patio", "stairs": "stairs", "closet": "closet", "laundry": "laundry",
+        "office": "room", "other": "room"}
 NAME = {"living": "Living Room", "kitchen": "Kitchen", "dining": "Dining", "bedroom": "Bedroom", "bathroom": "Bathroom", "hall": "Hall",
-        "balcony": "Balcony", "closet": "Closet", "laundry": "Laundry", "office": "Office", "other": "Room"}  # short, like OCR labels
+        "balcony": "Balcony", "terrace": "Terrace", "garden": "Garden", "stairs": "Stairs", "closet": "Closet", "laundry": "Laundry",
+        "office": "Office", "other": "Room"}  # short, like OCR labels
 STANDARD_M = {"bed": 2.0, "bathtub": 1.6, "countertop": 0.6}  # long side, long side, depth
 FIXTURE_HEIGHT_M = {"bed": 0.5, "sofa": 0.8, "table": 0.75, "dining_table": 0.75, "chair": 0.9, "wardrobe": 2.0, "cabinet": 0.9,
                     "countertop": 0.9, "stove": 0.9, "fridge": 1.8, "sink": 0.9, "toilet": 0.75, "shower": 0.05, "bathtub": 0.55,
@@ -55,10 +58,43 @@ def labels_from_analysis(analysis: PlanAnalysis | None, labels: list[RoomLabel],
         out.append(
             RoomLabel(
                 name=NAME[room.type], kind=kind, x=anchor.x, y=anchor.y, box=(anchor.x - 1, anchor.y - 1, 2, 2), text=room.name,
-                dims_m=dims, dims_text=room.dimension_text if dims else None,
+                dims_m=dims, dims_text=room.dimension_text if dims else None, **vision_area(room),
             )
         )
     return out
+
+
+def vision_area(room) -> dict:
+    """A floor area the model read off the plan (printed, confident enough), as RoomLabel fields."""
+    if room.area_source == "annotated" and room.area_m2 and room.area_m2 > 0 and room.area_confidence >= 0.5:
+        return {"area_m2": float(room.area_m2), "area_text": room.area_text or f"{room.area_m2:g} m²"}
+    return {}
+
+
+def areas_from_analysis(zones: list[dict], analysis: PlanAnalysis | None, size: tuple[int, int]) -> None:
+    """Printed areas the model read, given to the OpenCV zones OCR left without one: each model room to the zone
+    that overlaps it most (polygon containment), only when that zone is the same kind of space."""
+    if not analysis:
+        return
+    claimed: set[str] = {z["id"] for z in zones if z.get("printed_area_m2")}
+    for room in analysis.rooms:
+        fields = vision_area(room)
+        if not fields:
+            continue
+        poly = Polygon([_px(p, size) for p in room.polygon]).buffer(0)
+        best, overlap = None, 0.0
+        for z in zones:
+            if len(z.get("polygon") or []) < 3:
+                continue
+            shared = Polygon(z["polygon"]).buffer(0).intersection(poly).area
+            if shared > overlap:
+                best, overlap = z, shared
+        if best is None or best["id"] in claimed or overlap < 0.5 * min(poly.area, Polygon(best["polygon"]).buffer(0).area):
+            continue
+        if KIND[room.type] != best.get("kind") and best.get("name") not in ("Room",):
+            continue  # the model's living room is not this kitchen
+        claimed.add(best["id"])
+        best.update(printed_area_m2=round(fields["area_m2"], 3), area_text=fields["area_text"], area_source="vision")
 
 
 def drop_furniture_walls(walls: list, analysis: PlanAnalysis | None, size: tuple[int, int]) -> tuple[list, int]:

@@ -98,6 +98,7 @@ class OcrMeasurement:
     pair: tuple[float, float] | None = None
     label: str | None = None
     uncertain: bool = False
+    area_m2: float | None = None
 
 
 def normalize(text: str) -> str:
@@ -167,6 +168,26 @@ def parse_dimension(text: str, drawing_unit: str | None = None) -> Dimension | N
 
 def _apply_unit(value: float, unit: str) -> float:
     return value * FT if unit == "ft" else value if unit == "m" else 0.0
+
+
+# "25.12 m²", "25,12 m2", "25.12 sqm", "25.12 sq m", "270 sq ft", "270 ft²" (OCR often reads ² as 2 or ?).
+_AREA = re.compile(
+    r"(?P<v>\d+(?:[.,]\d+)?)\s*(?:(?P<m>m\s*[²2?]|m\^2|sq\.?\s*m(?:etres?|eters?)?\b|sqm|mq)|(?P<f>ft\s*[²2]|sq\.?\s*f(?:ee)?t\b|sqft|sf\b))",
+    re.IGNORECASE,
+)
+SQFT = FT * FT
+
+
+def parse_area(text: str) -> tuple[float, str] | None:
+    """A printed floor area → (square metres, the text as written). Never a length: '25.12 m²' is 25.12 m², not 25.12 m."""
+    m = _AREA.search(normalize(text))
+    if not m:
+        return None
+    value = float(m["v"].replace(",", "."))
+    area = value if m["m"] else value * SQFT
+    if not 0.5 <= area <= 2000:
+        return None
+    return area, m.group(0).strip()
 
 
 def parse_length_to_meters(token: str) -> float | None:
@@ -248,7 +269,7 @@ def _merge_variants(boxes: list[OcrBox]) -> list[OcrBox]:
     """Same text region read by several variants: keep the reading that parses best / scores highest."""
 
     def quality(b: OcrBox) -> tuple:
-        has_dim = parse_dimension(b.text) is not None
+        has_dim = parse_dimension(b.text) is not None or parse_area(b.text) is not None
         has_name = parse_room_label(b.text) is not None
         return (has_dim or has_name, b.score, len(b.text.strip()))
 
@@ -421,7 +442,9 @@ def room_labels(boxes: list[OcrBox]):
         d = parse_dimension(b.text, drawing_unit)
         if d:
             dims.append((b, d))
+    areas = [(b, a) for b in boxes if (a := parse_area(b.text))]
     used: set[int] = set()
+    used_areas: set[int] = set()
     labels = []
     for b in boxes:
         named = parse_room_label(b.text)
@@ -443,6 +466,12 @@ def room_labels(boxes: list[OcrBox]):
             if best:
                 used.add(best[1])
                 dim_box, dim = best[2], best[3]
+        area = parse_area(b.text)
+        if area is None:
+            near = _below(b, [ab for ab, _ in areas], used_areas)
+            if near is not None:
+                used_areas.add(near)
+                area = areas[near][1]
         x, y = b.x + b.width / 2, b.y + b.height / 2
         if dim_box is not None and dim_box is not b:
             # Anchor between name and dimension: the label block's centre.
@@ -459,9 +488,24 @@ def room_labels(boxes: list[OcrBox]):
                 dims_m=(dim.a, dim.b) if dim else None,
                 dims_text=dim.text if dim else None,
                 dims_uncertain=dim.uncertain if dim else False,
+                area_m2=area[0] if area else None,
+                area_text=area[1] if area else None,
             )
         )
     return labels, drawing_unit
+
+
+def _below(label: OcrBox, candidates: list[OcrBox], used: set[int]) -> int | None:
+    """The nearest unused box printed just under (or on the line of) a room name: its size or area."""
+    best = None
+    for i, c in enumerate(candidates):
+        if i in used or c is label:
+            continue
+        dy = c.y - (label.y + label.height)
+        overlap = min(label.x + label.width, c.x + c.width) - max(label.x, c.x)
+        if -label.height * 0.3 <= dy <= label.height * 2.5 and overlap > -label.height and (best is None or dy < best[0]):
+            best = (dy, i)
+    return best[1] if best else None
 
 
 def _is_title(b: OcrBox, boxes: list[OcrBox]) -> bool:
@@ -484,7 +528,8 @@ def measurements_from_boxes(boxes: list[OcrBox], warnings: list[str] | None = No
     for b in boxes:
         d = parse_dimension(b.text, unit)
         named = parse_room_label(b.text)
-        if not d and not named:
+        area = parse_area(b.text)
+        if not d and not named and not area:
             continue
         found.append(
             OcrMeasurement(
@@ -498,52 +543,81 @@ def measurements_from_boxes(boxes: list[OcrBox], warnings: list[str] | None = No
                 pair=(d.a, d.b) if d else None,
                 label=named[0] if named else None,
                 uncertain=d.uncertain if d else False,
+                area_m2=area[0] if area else None,
             )
         )
-    if boxes and not any(m.pair for m in found):
-        warnings.append("OCR read text but no printed room dimensions.")
+    if boxes and not any(m.pair or m.area_m2 for m in found):
+        warnings.append("OCR read text but no printed room dimensions or areas.")
     return found, warnings
 
 
 # ── Scale ──────────────────────────────────────────────────────────────────────────────────
 
 
+AREA_AGREEMENT = 0.08  # printed lengths and printed areas within 8 % (linear) of each other agree
+
+
 def calibrate(zones: list[dict]) -> dict:
-    """Pixels-per-metre from printed room dimensions vs measured clear widths.
+    """Metres-per-pixel from what is printed on the plan, checked against the drawing.
 
-    Every labelled zone bounded by walls (or a drawn line) contributes one candidate per axis.
-    The printed pair is matched to (width, depth) in the orientation that agrees best. Outliers
-    are rejected with a median/MAD test; X and Y are compared to detect non-uniform scaling.
+    Printed room sizes (W × L) give one candidate per axis, the pair matched to (width, depth) in the orientation
+    that agrees best. Printed floor areas give one isotropic candidate each, √(area m² / polygon px²), on the room's
+    real interior polygon (never its bounding box). Lengths come first; areas calibrate alone when no length is
+    printed and otherwise cross-check them: a disagreement is reported, never silently resolved. Outliers within
+    each kind are rejected with a median/MAD test; X and Y are compared to detect non-uniform scaling.
     """
-    candidates = []
-    for z in zones:
-        dims = z.get("dims_m")
-        m = z.get("measure_px") or {}
-        if not dims or not m.get("width") or not m.get("depth"):
-            continue
-        if z.get("boundary") == "inferred":
-            continue  # a cut we chose is not evidence of size
-        wx, wy = m["width"], m["depth"]
-        a, b = dims
-        options = [((a / wx), (b / wy)), ((b / wx), (a / wy))]
-        mx, my = min(options, key=lambda o: abs(o[0] - o[1]) / max(o[0], o[1]))
-        swapped = options.index((mx, my)) == 1
-        candidates.append(
-            {
-                "zone_id": z["id"],
-                "name": z["name"],
-                "printed": z.get("dims_text"),
-                "printed_m": [b, a] if swapped else [a, b],
-                "measured_px": [wx, wy],
-                "mpp_x": mx,
-                "mpp_y": my,
-                "uncertain": bool(z.get("dims_uncertain")),
-            }
-        )
-    result = {"meters_per_pixel": None, "confidence": 0.0, "candidates": candidates, "inliers": [], "warnings": [], "uniform": True}
-    if not candidates:
-        return result
+    candidates = [c for z in zones if (c := _length_candidate(z))]
+    areas = [c for z in zones if (c := _area_candidate(z))]
+    result = {"meters_per_pixel": None, "confidence": 0.0, "candidates": candidates, "area_candidates": areas, "inliers": [], "warnings": [], "uniform": True}
+    lengths = _calibrate_lengths(candidates, result) if candidates else None
+    by_area = _calibrate_areas(areas, result) if areas else None
+    if lengths and by_area:
+        gap = abs(lengths - by_area) / lengths
+        result["agreement"] = round(1 - gap, 3)
+        if gap > AREA_AGREEMENT:
+            result["conflict"] = True
+            result["confidence"] = min(result["confidence"], 0.5)
+            result["warnings"].append(
+                f"The printed room sizes and the printed room areas disagree by {gap:.0%}: the sizes are used. Check the plan's measurements."
+            )
+        else:
+            result["confidence"] = round(min(0.95, result["confidence"] + 0.05), 2)
+            result["source"] = "printed dimensions + printed areas"
+    elif by_area:
+        result["meters_per_pixel"] = by_area
+        result["source"] = "printed areas"
+    return result
 
+
+def _length_candidate(z: dict) -> dict | None:
+    dims = z.get("dims_m")
+    m = z.get("measure_px") or {}
+    if not dims or not m.get("width") or not m.get("depth") or z.get("boundary") == "inferred":
+        return None  # a cut we chose is not evidence of size
+    wx, wy = m["width"], m["depth"]
+    a, b = dims
+    options = [((a / wx), (b / wy)), ((b / wx), (a / wy))]
+    mx, my = min(options, key=lambda o: abs(o[0] - o[1]) / max(o[0], o[1]))
+    swapped = options.index((mx, my)) == 1
+    return {"zone_id": z["id"], "name": z["name"], "printed": z.get("dims_text"), "printed_m": [b, a] if swapped else [a, b],
+            "measured_px": [wx, wy], "mpp_x": mx, "mpp_y": my, "uncertain": bool(z.get("dims_uncertain"))}
+
+
+def _area_candidate(z: dict) -> dict | None:
+    from shapely.geometry import Polygon
+
+    area = z.get("printed_area_m2")
+    if not area or len(z.get("polygon") or []) < 3 or z.get("boundary") == "inferred":
+        return None
+    px2 = Polygon(z["polygon"]).buffer(0).area  # the interior polygon itself, not its bounding box
+    if px2 <= 0:
+        return None
+    return {"zone_id": z["id"], "name": z["name"], "printed": z.get("area_text"), "printed_m2": area, "polygon_px2": round(px2, 1),
+            "mpp": float(np.sqrt(area / px2)), "source": z.get("area_source") or "printed",
+            "weight": 1.0 if z.get("area_source", "printed") == "printed" else 0.6}  # OCR'd text outweighs the model's reading
+
+
+def _calibrate_lengths(candidates: list[dict], result: dict) -> float | None:
     values = np.array([[c["mpp_x"], c["mpp_y"]] for c in candidates])
     flat = values.ravel()
     med = float(np.median(flat))
@@ -553,12 +627,12 @@ def calibrate(zones: list[dict]) -> dict:
         c["inlier"] = i in inlier_rows
     if not inlier_rows:
         result["warnings"].append("Printed dimensions disagree with each other and with the drawing; the scale is estimated instead.")
-        return result
+        return None
     inl = values[inlier_rows]
     mpp = float(np.median(inl))
     mx, my = float(np.median(inl[:, 0])), float(np.median(inl[:, 1]))
     spread = float(np.std(inl) / mpp) if len(inl) > 1 else 0.0
-    result.update(meters_per_pixel=mpp, inliers=[candidates[i]["zone_id"] for i in inlier_rows], spread=round(spread, 3))
+    result.update(meters_per_pixel=mpp, inliers=[candidates[i]["zone_id"] for i in inlier_rows], spread=round(spread, 3), source="printed dimensions")
     result["mpp_x"], result["mpp_y"] = mx, my
     if abs(mx - my) / mpp > 0.06:
         result["uniform"] = False
@@ -577,4 +651,40 @@ def calibrate(zones: list[dict]) -> dict:
     result["confidence"] = round(max(conf, 0.0), 2)
     if n == 1:
         result["warnings"].append("Scale comes from a single printed dimension.")
-    return result
+    return mpp
+
+
+def _calibrate_areas(areas: list[dict], result: dict) -> float | None:
+    """Weighted median of the area candidates after dropping the ones far from it (a mislabelled or mis-cut room)."""
+    values = np.array([a["mpp"] for a in areas])
+    weights = np.array([a["weight"] for a in areas])
+    med = _weighted_median(values, weights)
+    mad = float(np.median(np.abs(values - med)))
+    keep = np.abs(values - med) <= max(3 * 1.4826 * mad, 0.06 * med)
+    for a, k in zip(areas, keep):
+        a["inlier"] = bool(k)
+    if not keep.any():
+        return None
+    mpp = _weighted_median(values[keep], weights[keep])
+    n = int(keep.sum())
+    spread = float(np.std(values[keep]) / mpp) if n > 1 else 0.0
+    rejected = [a["name"] for a in areas if not a["inlier"]]
+    if rejected:
+        result["warnings"].append(f"Ignored printed areas that do not match their drawn room: {', '.join(rejected)}.")
+    if n == 1:
+        result["warnings"].append("Scale comes from a single printed room area.")
+    printed = all(a["source"] == "printed" for a in areas if a["inlier"])
+    # An area fixes the scale but not each side: a little below printed lengths. One area alone stays moderate.
+    conf = 0.55 if n == 1 else min(0.9, 0.6 + 0.1 * n - spread)
+    result["area_mpp"] = mpp
+    result["area_inliers"] = [a["zone_id"] for a in areas if a["inlier"]]
+    if not result.get("meters_per_pixel"):
+        result["confidence"] = round(max(conf if printed else conf - 0.1, 0.0), 2)
+    return mpp
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    order = np.argsort(values)
+    v, w = values[order], weights[order]
+    cum = np.cumsum(w)
+    return float(v[np.searchsorted(cum, cum[-1] / 2)])

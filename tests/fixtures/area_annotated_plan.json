@@ -1,0 +1,23 @@
+{
+  "_source": "Traced from the customer's 'Fit into my room' floor plan (living 25.12 m², dining 15.56 m², kitchen 8.47 m², printed areas only, no wall lengths). Pixels of a 1021 × 574 crop.",
+  "image_size": [1021, 574],
+  "rooms": [
+    {"id": "r1", "kind": "living", "polygon": [[25, 25], [320, 25], [320, 520], [295, 550], [25, 550]]},
+    {"id": "r2", "kind": "hall", "polygon": [[325, 180], [580, 180], [580, 245], [325, 245]]},
+    {"id": "r3", "kind": "dining", "polygon": [[333, 260], [665, 260], [665, 550], [365, 550], [333, 520]]},
+    {"id": "r4", "kind": "kitchen", "polygon": [[590, 45], [655, 45], [655, 25], [825, 25], [825, 250], [745, 250], [745, 280], [655, 280], [655, 250], [590, 250]]},
+    {"id": "r5", "kind": "patio", "polygon": [[850, 25], [1021, 25], [1021, 550], [850, 550]]}
+  ],
+  "ocr": [
+    {"text": "LIVING ROOM", "box": [110, 186, 105, 14]},
+    {"text": "25.12m²", "box": [133, 203, 58, 14]},
+    {"text": "HALL", "box": [397, 207, 38, 14]},
+    {"text": "WC", "box": [518, 96, 25, 14]},
+    {"text": "KITCHEN", "box": [680, 126, 66, 14]},
+    {"text": "8.47m²", "box": [686, 143, 52, 14]},
+    {"text": "DINING ROOM", "box": [437, 300, 105, 14]},
+    {"text": "15.56m²", "box": [462, 317, 58, 14]},
+    {"text": "GARDEN", "box": [893, 306, 64, 14]}
+  ],
+  "printed_m2": {"Living Room": 25.12, "Dining": 15.56, "Kitchen": 8.47}
+}

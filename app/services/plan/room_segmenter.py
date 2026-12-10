@@ -32,6 +32,15 @@ class RoomLabel:
     dims_m: tuple[float, float] | None = None
     dims_text: str | None = None
     dims_uncertain: bool = False
+    area_m2: float | None = None  # a floor area printed on the plan (m²), never a length
+    area_text: str | None = None
+
+
+def printed_area(label: RoomLabel | None, source: str = "printed") -> dict:
+    """The zone fields for a printed floor area (empty without one): kept through every step to the API."""
+    if not label or not label.area_m2:
+        return {}
+    return {"printed_area_m2": round(label.area_m2, 3), "area_text": label.area_text, "area_source": source}
 
 
 @dataclass
@@ -149,6 +158,7 @@ def segment(
                     "dims_m": list(label.dims_m) if label and label.dims_m else None,
                     "dims_text": label.dims_text if label else None,
                     "dims_uncertain": bool(label.dims_uncertain) if label else False,
+                    **printed_area(label),
                     "measure_px": room["measure_px"] if len(parts) == 1 else _chords(_raster(geom, sealed.shape) & ~sealed),
                 }
             )

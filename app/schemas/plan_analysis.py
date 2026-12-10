@@ -14,7 +14,9 @@ from pydantic import BaseModel, Field
 
 Point = Annotated[list[float], Field(min_length=2, max_length=2)]  # normalised [x, y]; lists, not tuples (JSON-schema friendly)
 DimensionSource = Literal["annotated", "inferred", "unknown"]
-RoomType = Literal["living", "kitchen", "dining", "bedroom", "bathroom", "hall", "balcony", "closet", "laundry", "office", "other"]
+RoomType = Literal[
+    "living", "kitchen", "dining", "bedroom", "bathroom", "hall", "balcony", "terrace", "garden", "stairs", "closet", "laundry", "office", "other",
+]
 FurnitureType = Literal[
     "bed", "sofa", "table", "dining_table", "chair", "wardrobe", "cabinet", "countertop", "stove", "fridge",
     "sink", "toilet", "shower", "bathtub", "washer", "desk", "tv", "other",
@@ -29,9 +31,13 @@ class Room(BaseModel):
     polygon: list[Point] = Field(description="Room boundary, normalised, clockwise or counter-clockwise")
     estimated_width_m: float | None = None
     estimated_length_m: float | None = None
-    area_m2: float | None = None
     dimension_source: DimensionSource = "unknown"
-    dimension_text: str | None = Field(default=None, description="The size exactly as written on the plan, if any")
+    dimension_text: str | None = Field(default=None, description="Width × length exactly as written on the plan, if any")
+    # A printed FLOOR AREA (m²) is not a length: it never fills estimated_width_m / estimated_length_m.
+    area_m2: float | None = Field(default=None, description="Floor area in square metres (converted from ft² if printed so)")
+    area_source: DimensionSource = Field(default="unknown", description="annotated = printed on the plan")
+    area_text: str | None = Field(default=None, description="The area exactly as written, e.g. '25.12m²'")
+    area_confidence: float = Field(default=0.5, ge=0, le=1)
     connects_to: list[str] = Field(default_factory=list, description="Ids of rooms reachable through a door or open side")
     confidence: float = Field(default=0.5, ge=0, le=1)
 
