@@ -412,7 +412,7 @@ def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal[
         start += n
     total = start - 1
     out = io.BytesIO()
-    canvas = Canvas(out, pagesize=work_order.PAGE, pageCompression=1)
+    canvas = work_order.A3Canvas(out, pageCompression=1)  # A3: the drawings and their sizes printed larger
     canvas.setTitle(f"Sha2ty: {(room or {}).get('task', {}).get('title') or ''}")
     canvas.setAuthor("Sha2ty")
     if room:

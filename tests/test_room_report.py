@@ -84,7 +84,7 @@ def test_five_placed_pieces_make_six_pages_one_per_piece(lang, monkeypatch):
     assert len(pages(pdf)) == 6, "the room page, then exactly one page per placed piece"
     assert len(planned) == 2, "identical pieces reuse one plan and one set of drawings"
     assert [r["pages"] for r in log[0]["rows"]] == [(2, 5), (6, 6)], "the room page points at each piece's pages"
-    assert all(r["pages"] == 1 and r["strip_rows"] for r in log[1:]), "each piece page carries its component table"
+    assert all(r["pages"] == 1 and r["table_rows"] for r in log[1:]), "each piece page carries its component table"
     numbers = sorted(int(m) for report in log[1:] for t in report["texts"] for m in re.findall(r"\b(\d+) / 6\b", t))
     assert numbers == [2, 3, 4, 5, 6], "one document, numbered once, in order"
     if lang == "en":
@@ -96,7 +96,7 @@ def test_a_room_piece_page_lists_every_component_in_brief():
     _, report = wo.build(task, "en", **inputs, one_page=True)
     assert report["pages"] == 1
     refs = [r["ref"] for r in report["schedule"]]
-    assert report["strip_rows"] == refs or len(report["strip_rows"]) < len(refs) and any("more" in t for t in report["texts"])
+    assert sorted(report["table_rows"]) == sorted(refs) or len(report["table_rows"]) < len(refs) and any("more" in t for t in report["texts"])
 
 
 def test_the_room_page_names_each_piece_readably_with_its_pages_and_the_total_budget_once():
