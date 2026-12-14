@@ -667,6 +667,7 @@ async def vendor_profile(vendor_id: UUID, request: Request) -> dict[str, Any]:
         "vendor": {k: vendor.get(k) for k in ("id", "name", "location", "logo_url", "created_at")}
         | {"service_areas": vendor.get("service_areas") or [], "bio": vendor.get("bio") or "",
            # Only pictures stored on Sha2ty: a vendor cannot point the page at someone else's site.
+           "banner_url": vendor.get("banner_url") if str(vendor.get("banner_url") or "").startswith(file_prefixes(settings)) else None,
            "portfolio": [p for p in vendor.get("portfolio") or [] if isinstance(p, dict) and str(p.get("url", "")).startswith(file_prefixes(settings))][:12]},
         "stats": {"completed_projects": len(completed), "active_projects": len(projects) - len(completed),
                   "bids": len(bids), "rating": rating, "reviews": len(reviews)},

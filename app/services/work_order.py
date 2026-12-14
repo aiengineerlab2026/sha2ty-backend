@@ -49,6 +49,7 @@ from app.services.request_report import AMBER, LINE, MUTED, NAVY, WHITE, WOOD_TY
 
 Lang = Literal["ar", "en"]
 PW, PH = landscape(A4)  # 841.9 × 595.3 pt
+PAGE = (PW, PH)
 MARGIN = 8 / 25.4 * 72  # 8 mm print-safe
 INNER = HexColor("#334155")
 DIM = HexColor("#0F2A4A")
@@ -1027,14 +1028,14 @@ def _draw_paired_card(c: Canvas, sh: Sheet, box: tuple[float, float, float, floa
 
 
 def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool,
-                       textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None) -> None:
+                       textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None, first: int = 1) -> None:
     """Each piece framed on itself, its materials beside it. Four a page only when they stay readable."""
     by_ref = {r.get("ref"): r for r in schedule}
     estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
     cards = report.setdefault("cards", []) if report is not None else []
     pages = component_pages(shots)
     for i, chunk in enumerate(pages):
-        page_no = i + 2
+        page_no = first + i + 1
         hy = PH - MARGIN - 22
         c.setFillColor(AMBER)
         c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
@@ -1099,7 +1100,7 @@ def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images
         c.showPage()
 
 
-def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int) -> None:
+def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, first: int = 1) -> None:
     """Further landscape pages, 4–6 component drawings each (fewer on a short last page, drawn larger)."""
     names = {m["ref"]: m for m in mats}
     estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
@@ -1107,7 +1108,7 @@ def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: L
     pages = math.ceil(len(pieces) / per)
     for i in range(pages):
         chunk = pieces[i * per:(i + 1) * per]
-        page_no = i + 2
+        page_no = first + i + 1
         hx, hy = MARGIN, PH - MARGIN - 22
         c.setFillColor(AMBER)
         c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
@@ -1740,8 +1741,14 @@ def _columns(rows: list[Any]) -> list[list[Any]]:
 
 def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]] | None = None, images: dict[str, bytes] | None = None,
           appearance: bytes | None = None, appearance_ai: bool = False, textures: dict[str, bytes] | None = None, customer: str | None = None,
-          page_url: str | None = None, now: datetime | None = None, model_materials: dict[str, dict[str, Any]] | None = None) -> tuple[bytes, dict[str, Any]]:
+          page_url: str | None = None, now: datetime | None = None, model_materials: dict[str, dict[str, Any]] | None = None,
+          canvas: Canvas | None = None, pages: tuple[int, int] | None = None, one_page: bool = False) -> tuple[bytes, dict[str, Any]]:
     """(the PDF: A4 landscape, one assembly page plus component pages when the piece needs them; the layout report).
+    `canvas`: draw this piece's pages onto it (a room's report, every piece in one PDF) and return no bytes: the
+    caller saves it. `pages`: (this piece's first page number, the document's page count) so a room's report is
+    numbered as one document; the layout report's "pages" stays this piece's own count. `one_page`: the assembly
+    page alone (a room's report has one page a model): its part sizes stay on the drawing, no component or
+    personalisation pages.
     `model_materials`: the source model's own record per part (its category, finish and colour), used where the
     customer chose nothing."""
     T = L[lang]
@@ -1766,7 +1773,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     # piece in place on the model, those pictures are the component pages (about four per page).
     # A capture that draws components in place never falls back to generic diagrams: every cut piece needs its picture.
     cut = manufacturing_rows(schedule)
-    contextual = bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION)
+    contextual = not one_page and (bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION))
     shots: list[dict[str, Any]] = []
     if contextual:
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1776,10 +1783,10 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         if missing:
             raise MissingDrawings(missing)
         shots = [comp for r in cut for comp in grouped.get(r.get("ref")) or []]
-    draw_pieces = not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
+    draw_pieces = not one_page and not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
     page_pieces = cut if draw_pieces else []
     total_pages = 1 + (len(component_pages(shots)) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
-    personal = design.get("personalisation") or None
+    personal = None if one_page else design.get("personalisation") or None
     if personal:
         total_pages += 1  # the personalised text and lighting, on a page of their own
     made_refs = {r.get("ref") for r in (page_pieces or cut)}
@@ -1788,9 +1795,10 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     # shop notes and the link to the full specification (every component size stays in `schedule`).
     R = regions(complexity, len(shown_views))
     out = io.BytesIO()
-    c = Canvas(out, pagesize=(PW, PH), pageCompression=1)
-    c.setTitle(f"{T['title']}: {task.get('title') or ''}")
-    c.setAuthor("Sha2ty")
+    c = canvas or Canvas(out, pagesize=(PW, PH), pageCompression=1)
+    if canvas is None:
+        c.setTitle(f"{T['title']}: {task.get('title') or ''}")
+        c.setAuthor("Sha2ty")
     sh = Sheet(c, rtl)
     report: dict[str, Any] = {"regions": R, "views": [], "pages": total_pages, "piece_count": len(shots) or len(page_pieces)}
 
@@ -2036,20 +2044,82 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     sh.text(foot, 0, fy_ + 2, T["assembly_foot"] if (page_pieces or shots) else T["footer"], 6.8, color=MUTED, width=fw * 0.72)
     c.setFont("Sans", 6.8)
     c.setFillColor(MUTED)
-    page = f"1 / {total_pages}"
+    first, grand = pages or (1, total_pages)
+    page = f"{first} / {grand}"
     gen = f"{T['generated']} {(now or datetime.now(timezone.utc)).strftime('%d/%m/%Y %H:%M')} · {page}"
     (c.drawString if rtl else c.drawRightString)(fx if rtl else fx + fw, fy_ + 2, shaped(gen))
     sh.log.append(gen)
     c.showPage()
     if shots:
-        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages, rtl, textures, report)
+        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, grand, rtl, textures, report, first=first)
     elif page_pieces:
-        draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages)
+        draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, str(task.get("title") or ""), ref, grand, first=first)
     if personal:
-        draw_personalisation_page(c, sh, personal, lang, str(task.get("title") or ""), ref, total_pages, total_pages)
-    c.save()
+        draw_personalisation_page(c, sh, personal, lang, str(task.get("title") or ""), ref, first + total_pages - 1, grand)
+    if canvas is None:
+        c.save()
     report["materials"] = mats
     report["schedule"] = schedule
     report["mat_of"] = mat_of
     report["texts"] = sh.log + [p.text for v in report["views"] for p in v["placed"]]
     return out.getvalue(), report
+
+
+ROOM_T: dict[str, dict[str, str]] = {
+    "en": {"title": "Room Work Order", "pieces": "Pieces to make", "piece": "Piece", "qty": "Qty", "size": "W × D × H (cm)", "more": "and {n} more"},
+    "ar": {"title": "طلب تنفيذ غرفة", "pieces": "القطع المطلوب تنفيذها", "piece": "القطعة", "qty": "الكمية", "size": "عرض × عمق × ارتفاع (سم)", "more": "و{n} أخرى"},
+}
+
+
+def draw_room_page(c: Canvas, task: dict[str, Any], lang: Lang, picture: bytes | None, rows: list[dict[str, Any]], page_no: int, total: int,
+                   customer: str | None = None) -> list[str]:
+    """A room request's first page: the whole room (its picture as the customer arranged it) and every piece to make,
+    with its quantity and size; each piece then has its own page. Returns what the page says (for checks)."""
+    T, R = L[lang], ROOM_T[lang]
+    sh = Sheet(c, lang == "ar")
+    full = (MARGIN, MARGIN, PW - 2 * MARGIN, PH - 2 * MARGIN)
+    top = PH - MARGIN
+    c.setFillColor(AMBER)
+    c.rect(MARGIN, top - 1.6, PW - 2 * MARGIN, 1.6, stroke=0, fill=1)
+    logo(c, sh.xbox(full, 0, 80), top - 32, size=18)
+    sh.text(full, 92, top - 18, R["title"], 13, bold=True, color=NAVY, width=360)
+    sh.text(full, 92, top - 32, f"{T['ref']} #{str(task.get('id', ''))[:8].upper()}   ·   {T['date']} {_date(task.get('created_at'))}", 7.4, color=MUTED, width=360)
+    sh.text(full, 0, top - 56, str(task.get("title") or ""), 15, bold=True, color=NAVY, width=PW - 2 * MARGIN)
+    facts = [f"{T['customer']}: {customer}"] if customer else []
+    facts += [f"{T['location']}: {task['location']}"] if task.get("location") else []
+    facts += [f"{T['deadline']}: {_date(task.get('deadline'))}"] if task.get("deadline") else []
+    if facts:
+        sh.text(full, 0, top - 70, "  ·  ".join(facts), 8, color=MUTED, width=PW - 2 * MARGIN)
+
+    body_top, body_bottom = top - 84, MARGIN + 18
+    table_w = 300.0
+    pic = (sh.xbox(full, 0, PW - 2 * MARGIN - table_w - 16), body_bottom, PW - 2 * MARGIN - table_w - 16, body_top - body_bottom)
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.7)
+    c.roundRect(*pic, 4, stroke=1, fill=0)
+    if picture:
+        c.drawImage(ImageReader(io.BytesIO(picture)), pic[0] + 4, pic[1] + 4, pic[2] - 8, pic[3] - 8, preserveAspectRatio=True, anchor="c", mask="auto")
+
+    table = (sh.xbox(full, PW - 2 * MARGIN - table_w, table_w), body_bottom, table_w, body_top - body_bottom)
+    y = body_top - 14
+    sh.text(table, 0, y, R["pieces"], 10, bold=True, color=NAVY, width=table_w)
+    y -= 18
+    cols = ((0, 18, "#"), (18, 150, R["piece"]), (172, 34, R["qty"]), (210, 90, R["size"]))
+    for x, width, head in cols:
+        sh.text(table, x, y, head, 7, bold=True, color=MUTED, width=width)
+    room_rows = int((y - body_bottom - 16) // 15)
+    shown = rows if len(rows) <= room_rows else rows[: room_rows - 1]
+    for i, row in enumerate(shown, 1):
+        y -= 15
+        c.setStrokeColor(LINE)
+        c.line(table[0], y + 11, table[0] + table_w, y + 11)
+        size = row.get("size") or {}
+        dims = " × ".join(num(size[k] * 100) for k in ("width", "depth", "height") if size.get(k)) or "—"
+        for (x, width, _), text in zip(cols, (str(i), str(row.get("title") or ""), str(row.get("qty") or 1), dims)):
+            sh.text(table, x, y, text, 8, bold=x == 18, color=NAVY, width=width)
+    if len(shown) < len(rows):
+        sh.text(table, 18, y - 15, R["more"].format(n=len(rows) - len(shown)), 7.4, color=MUTED, width=table_w - 18)
+    label = f"{page_no} / {total}"
+    sh.text(full, 0, MARGIN + 2, label, 8, bold=True, color=NAVY)
+    c.showPage()
+    return sh.log
