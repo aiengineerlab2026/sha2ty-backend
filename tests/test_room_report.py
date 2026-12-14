@@ -1,5 +1,5 @@
-"""A room request's report (api/reports.py room_report): each piece of the room is a work order of its own, every
-piece in one PDF, its pieces read from the plan the way the browser reads them for the drawings."""
+"""A room request's report (api/reports.py room_report): the room's page, then one page for every placed piece, all
+in one PDF, its pieces read from the plan the way the browser reads them for the drawings."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from app.services import work_order as wo
 import base64
 import copy
 import re
+
+import pytest
 
 from tests.test_request_report import build, load, pages
 
@@ -66,22 +68,35 @@ def _order(name: str):
     return task, {"views": views, "images": images, "appearance": base64.b64decode(cap["appearance"]), "appearance_ai": False, "textures": {}, "model_materials": {}}
 
 
-def test_the_room_report_is_the_room_page_then_each_pieces_full_work_order():
+@pytest.mark.parametrize("lang", ["en", "ar"])
+def test_five_placed_pieces_make_six_pages_one_per_piece(lang, monkeypatch):
     room = {"task": {"id": "4f2a9c10-0000-0000-0000-000000000000", "title": "Classic Salon", "location": "New Cairo", "budget_max": 90000},
             "picture": base64.b64decode(load("chair")[1]["appearance"]),
-            "rows": [{"title": "Chair", "qty": 6, "size": {"width": 0.5, "depth": 0.55, "height": 0.9}}, {"title": "Wardrobe", "qty": 1, "size": None}]}
-    alone = [wo.plan_order(*_order(name)[:1], "en", **_order(name)[1])["total_pages"] for name in ("chair", "wardrobe")]
+            "rows": [{"title": "Chair", "qty": 4, "size": {"width": 0.5, "depth": 0.55, "height": 0.9}}, {"title": "Wardrobe", "qty": 1, "size": None}]}
+    chair, wardrobe = _order("chair"), _order("wardrobe")
+    chair[0]["_count"] = 4  # four identical chairs placed: four pages, one plan
+    planned = []
+    real = wo.plan_order
+    monkeypatch.setattr(wo, "plan_order", lambda *a, **k: planned.append(1) or real(*a, **k))
     log: list = []
-    pdf = room_pdf([_order("chair"), _order("wardrobe")], "en", None, None, room, log)
+    pdf = room_pdf([chair, wardrobe], lang, None, None, room, log)
     assert pdf.startswith(b"%PDF") and pdf.count(b"%%EOF") == 1
-    assert len(pages(pdf)) == 1 + sum(alone), "the room page, then every page of each piece: nothing dropped to fit one page"
-    assert alone[1] > 2, "the wardrobe keeps its schedule and component pages"
-    rows = log[0]["rows"]
-    assert [r["pages"] for r in rows] == [(2, 1 + alone[0]), (2 + alone[0], 1 + sum(alone))], "the room page points at each piece's pages"
-    total = 1 + sum(alone)
-    labels = [t for report in log[1:] for t in report["texts"] if re.search(rf"\b\d+ / {total}\b", t)]
-    numbers = sorted({int(m) for t in labels for m in re.findall(rf"\b(\d+) / {total}\b", t)})
-    assert numbers == list(range(2, total + 1)), "one document, numbered once, in order"
+    assert len(pages(pdf)) == 6, "the room page, then exactly one page per placed piece"
+    assert len(planned) == 2, "identical pieces reuse one plan and one set of drawings"
+    assert [r["pages"] for r in log[0]["rows"]] == [(2, 5), (6, 6)], "the room page points at each piece's pages"
+    assert all(r["pages"] == 1 and r["strip_rows"] for r in log[1:]), "each piece page carries its component table"
+    numbers = sorted(int(m) for report in log[1:] for t in report["texts"] for m in re.findall(r"\b(\d+) / 6\b", t))
+    assert numbers == [2, 3, 4, 5, 6], "one document, numbered once, in order"
+    if lang == "en":
+        assert any("· 3/4" in t for report in log[1:] for t in report["texts"]), "identical pieces are told apart"
+
+
+def test_a_room_piece_page_lists_every_component_in_brief():
+    task, inputs = _order("wardrobe")
+    _, report = wo.build(task, "en", **inputs, one_page=True)
+    assert report["pages"] == 1
+    refs = [r["ref"] for r in report["schedule"]]
+    assert report["strip_rows"] == refs or len(report["strip_rows"]) < len(refs) and any("more" in t for t in report["texts"])
 
 
 def test_the_room_page_names_each_piece_readably_with_its_pages_and_the_total_budget_once():
@@ -108,3 +123,29 @@ def test_lights_and_appliances_are_not_in_the_carpenters_report():
     items = [SOFA, {**SOFA, "instanceId": "l1", "title": "07_table_lamp"}, {**SOFA, "instanceId": "l2", "category": "ceiling_light", "title": "Pendant"},
              {**SOFA, "instanceId": "t", "category": "tv", "title": "TV"}, {**SOFA, "instanceId": "ar", "title": "أباجورة"}]
     assert [g["ids"] for g in room_pieces(items)] == [["a"]]
+
+
+def test_room_inputs_reuse_the_models_render_and_read_each_drawing_once(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.api import reports
+
+    async def no_ai(*_a, **_k):
+        raise AssertionError("a room's report never asks for a generated picture")
+    monkeypatch.setattr(reports.report_photos, "appearance", no_ai)
+    monkeypatch.setattr(reports, "get_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr(reports, "file_prefixes", lambda _s: ("https://files/",))
+    monkeypatch.setattr(reports, "_model_materials", lambda *_a: asyncio.sleep(0, {}))
+    task, inputs = _order("chair")
+    work = task["spec"]["design"]["views"]["work_order"]
+    work["appearance_url"] = work["views"][0]["url"]
+    work["views"] = work["views"] + work["views"][:1]  # the same picture twice is read once
+    asked: list[str] = []
+
+    class Client:
+        async def get(self, url, **_):
+            asked.append(url)
+            return SimpleNamespace(status_code=200, content=inputs["images"][url])
+    got = asyncio.run(reports.room_inputs(Client(), None, [task]))[0]
+    assert got["appearance"] == inputs["images"][work["appearance_url"]] and got["appearance_ai"] is False
+    assert sorted(asked) == sorted(list(inputs["images"]) + [work["appearance_url"]])

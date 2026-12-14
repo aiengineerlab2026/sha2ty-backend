@@ -163,7 +163,9 @@ def test_the_room_report_numbers_a_salon_and_its_pieces_as_one_document():
                      {"title": "02_classic_armchair", "qty": 2, "size": {"width": 0.9, "depth": 0.85, "height": 0.95}}]}
     sofa = salon()
     chair = salon(title="02_classic_armchair", family="chair")
+    sofa[0]["_count"] = chair[0]["_count"] = 2
     log: list = []
     pdf = room_pdf([sofa, chair], "ar", None, None, room, log)
-    assert len(pages(pdf)) == 1 + sum(r["pages"] for r in log[1:])
+    assert len(pages(pdf)) == 5, "four placed pieces: the room page and one page each"
+    assert [r["pages"] for r in log[0]["rows"]] == [(2, 3), (4, 5)]
     assert [r["status"] for r in log[0]["rows"]] == ["جاهز للتسعير", "جاهز للتسعير"]

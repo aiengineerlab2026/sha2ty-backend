@@ -1329,13 +1329,18 @@ def draw_personalisation_page(c: Canvas, sh: Sheet, p: dict[str, Any], lang: Lan
 # ---------------------------------------------------------------- page planning
 
 
-def regions(complexity: str, n_views: int) -> dict[str, Any]:
+def regions(complexity: str, n_views: int, strip: float = 0.0) -> dict[str, Any]:
     """The page's regions (x, y, w, h in pt, y up). No component table: the drawings take that space. A narrow
-    sidebar holds the appearance, materials, shop notes and the link to the full specification."""
+    sidebar holds the appearance, materials, shop notes and the link to the full specification. `strip`: a band
+    under the drawings for a compact component table (a room's one page per piece)."""
     x0, y0, w, h = MARGIN, MARGIN, PW - 2 * MARGIN, PH - 2 * MARGIN
     header, footer, gap = 72.0, 11.0, 4.0
     main_y = y0 + footer + gap
     main_h = h - header - footer - gap
+    aside_full = (main_y, main_h)
+    if strip:
+        main_y += strip + gap
+        main_h -= strip + gap
     aside_w = 0.195 * w
     draw_w = w - aside_w - gap
     views: list[tuple[float, float, float, float]] = []
@@ -1357,8 +1362,50 @@ def regions(complexity: str, n_views: int) -> dict[str, Any]:
         first = 0.5 if complexity == "complex" else 0.62
         a = draw_w * first - 3
         views = [(x0, main_y, a, main_h), (x0 + a + 4, main_y, draw_w - a - 4, main_h)]
-    aside = (x0 + draw_w + gap, main_y, aside_w, main_h)
-    return {"header": (x0, PH - MARGIN - header, w, header), "views": views, "aside": aside, "footer": (x0, y0, w, footer)}
+    aside = (x0 + draw_w + gap, aside_full[0], aside_w, aside_full[1])
+    out = {"header": (x0, PH - MARGIN - header, w, header), "views": views, "aside": aside, "footer": (x0, y0, w, footer)}
+    if strip:
+        out["strip"] = (x0, y0 + footer + gap, draw_w, strip)
+    return out
+
+
+STRIP_LH, STRIP_PT = 8.6, 6.4  # the compact component table of a room's piece page
+
+
+def strip_height(rows: int) -> float:
+    """The compact table's band: a title line and its rows in three columns, at most about a third of the page."""
+    return 0.0 if not rows else min(150.0, 14 + STRIP_LH * (1 + math.ceil(rows / 3)))
+
+
+def draw_strip(c: Canvas, sh: "Sheet", box: tuple[float, float, float, float], schedule: list[dict[str, Any]], mats: list[dict[str, Any]],
+               mat_of: dict[str, str], lang: Lang, T: dict[str, str], family: str) -> list[str]:
+    """Every component in brief (ID, name, quantity, labelled size, material ID) in three columns under the
+    drawings; what does not fit says how many more. Returns the refs drawn."""
+    names = {m["ref"]: m for m in mats}
+    x, y, w, h = box
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.6)
+    c.roundRect(x, y, w, h, 4, stroke=1, fill=0)
+    sh.text(box, 6, y + h - 10, T["sched_title"], 7.6, bold=True, color=NAVY, width=w - 12)
+    per_col = max(1, int((h - 16) // STRIP_LH))
+    shown = schedule if len(schedule) <= per_col * 3 else schedule[: per_col * 3 - 1]
+    col_w = (w - 12) / 3
+    drawn = []
+    for i, row in enumerate(shown):
+        col, line = divmod(i, per_col)
+        cy = y + h - 20 - line * STRIP_LH
+        cx = 6 + col * col_w
+        mref = mat_of.get(row.get("ref") or "")
+        size = size_text(row, T, (names.get(mref or "") or {}).get("thickness_mm"))
+        ref = str(row.get("ref") or "")
+        idw = sh.text(box, cx, cy, ref, STRIP_PT, bold=True, color=GOLD_REF)
+        text = f"{shop_name(row, lang, family)} ×{int(row.get('quantity') or 1)} · {size}" + (f" · {mref}" if mref else "")
+        sh.text(box, cx + idw + 4, cy, text, STRIP_PT, color=NAVY, width=col_w - idw - 10)
+        drawn.append(ref)
+    if len(shown) < len(schedule):
+        col, line = divmod(len(shown), per_col)
+        sh.text(box, 6 + col * col_w, y + h - 20 - line * STRIP_LH, ROOM_T[lang]["more"].format(n=len(schedule) - len(shown)), STRIP_PT, color=MUTED, width=col_w)
+    return drawn
 
 
 # ---------------------------------------------------------------- materials (resolved, grouped, every one listed)
@@ -1931,17 +1978,20 @@ def plan_order(task: dict[str, Any], lang: Lang = "ar", *, images: dict[str, byt
     # Every piece has its printed schedule and specifications (the assembly page alone when `one_page`).
     section = None if one_page or not schedule else schedule_section(task, wo, meta, schedule, mats, mat_of, raw_specs, spec_text, requested, measured, family, lang)
     sched_pages = len(section["plan"]) if section else 0
+    # a room's piece page has no schedule pages, but its room page still says whether it is ready
+    ready = section["ready"] if section else readiness(spec, wo, meta, schedule, mats, mat_of, raw_specs, requested, measured, T)
     personal = None if one_page else design.get("personalisation") or None
     total_pages = 1 + sched_pages + (len(component_pages(shots)) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0) + (1 if personal else 0)
     return {"spec": spec, "design": design, "meta": meta, "wo": wo, "quantity": quantity, "schedule": schedule, "mats": mats, "mat_of": mat_of,
             "complexity": complexity, "family": family, "spec_text": spec_text, "requested": requested, "measured": measured, "cut": cut, "shots": shots,
-            "draw_pieces": draw_pieces, "page_pieces": page_pieces, "section": section, "sched_pages": sched_pages, "personal": personal, "total_pages": total_pages}
+            "draw_pieces": draw_pieces, "page_pieces": page_pieces, "section": section, "sched_pages": sched_pages, "personal": personal, "total_pages": total_pages,
+            "ready": ready, "one_page": one_page}
 
 
 def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]] | None = None, images: dict[str, bytes] | None = None,
           appearance: bytes | None = None, appearance_ai: bool = False, textures: dict[str, bytes] | None = None, customer: str | None = None,
           page_url: str | None = None, now: datetime | None = None, model_materials: dict[str, dict[str, Any]] | None = None,
-          canvas: Canvas | None = None, pages: tuple[int, int] | None = None, one_page: bool = False) -> tuple[bytes, dict[str, Any]]:
+          canvas: Canvas | None = None, pages: tuple[int, int] | None = None, one_page: bool = False, plan: dict[str, Any] | None = None) -> tuple[bytes, dict[str, Any]]:
     """(the PDF: A4 landscape, one assembly page plus component pages when the piece needs them; the layout report).
     `canvas`: draw this piece's pages onto it (a room's report, every piece in one PDF) and return no bytes: the
     caller saves it. `pages`: (this piece's first page number, the document's page count) so a room's report is
@@ -1949,12 +1999,13 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     page alone (a room's report has one page a model): its part sizes stay on the drawing, no component or
     personalisation pages.
     `model_materials`: the source model's own record per part (its category, finish and colour), used where the
-    customer chose nothing."""
+    customer chose nothing. `plan`: plan_order's result, when the caller already has it (identical room pieces)."""
     T = L[lang]
     rtl = lang == "ar"
     images = images or {}
     textures = textures or {}
-    P = plan_order(task, lang, images=images, model_materials=model_materials, one_page=one_page)
+    P = plan or plan_order(task, lang, images=images, model_materials=model_materials, one_page=one_page)
+    one_page = P["one_page"]
     spec, design, meta, wo, quantity = P["spec"], P["design"], P["meta"], P["wo"], P["quantity"]
     schedule, mats, mat_of, complexity = P["schedule"], P["mats"], P["mat_of"], P["complexity"]
     specs = P["spec_text"]
@@ -1966,7 +2017,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
 
     # No component table. The drawings take that space; the sidebar holds the appearance, materials,
     # shop notes and the link to the full specification (every component size stays in `schedule`).
-    R = regions(complexity, len(shown_views))
+    R = regions(complexity, len(shown_views), strip_height(len(schedule)) if one_page else 0.0)
     out = io.BytesIO()
     c = canvas or Canvas(out, pagesize=(PW, PH), pageCompression=1)
     if canvas is None:
@@ -1974,7 +2025,9 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         c.setAuthor("Sha2ty")
     sh = Sheet(c, rtl)
     report: dict[str, Any] = {"regions": R, "views": [], "pages": total_pages, "piece_count": len(shots) or len(page_pieces),
-                              "family": P["family"], "readiness": section["ready"] if section else None, "schedule_pages": sched_pages}
+                              "family": P["family"], "readiness": P["ready"], "schedule_pages": sched_pages}
+    if "strip" in R:
+        report["strip_rows"] = draw_strip(c, sh, R["strip"], schedule, mats, mat_of, lang, T, P["family"])
 
     # ---- header: each fact in its own place. Overall sizes sit in their own box, clear of the title.
     hx, hy, hw, hh = R["header"]

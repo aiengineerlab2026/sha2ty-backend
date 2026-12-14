@@ -1,12 +1,13 @@
 """The carpenter work order of an implementation request (services/work_order.py), for whoever may see the request:
 its customer, the vendors it is open to (or who made an offer), and admins. A room request's report holds every
-piece's full work order in one PDF."""
+piece on one page of one PDF."""
 
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
+import asyncio
 import io
 import json
 import re
@@ -165,9 +166,24 @@ async def _seen_task(client: httpx.AsyncClient, task_id: UUID, authorization: st
     return task, trusted
 
 
-async def _order_inputs(client: httpx.AsyncClient, request: Request, task: dict[str, Any]) -> dict[str, Any]:
+FETCHES = 8  # storage reads in flight for one report
+ROOM_PIECES = 3  # room pieces read at once (each with its own FETCHES)
+
+
+async def _gather(n: int, jobs: list[Any]) -> list[Any]:
+    """Run coroutines with at most `n` in flight, results in order."""
+    gate = asyncio.Semaphore(n)
+
+    async def one(job: Any) -> Any:
+        async with gate:
+            return await job
+    return await asyncio.gather(*(one(j) for j in jobs))
+
+
+async def _order_inputs(client: httpx.AsyncClient, request: Request, task: dict[str, Any], ai: bool = True) -> dict[str, Any]:
     """What one model's work order is drawn from: its views, drawings, appearance picture, textures and the source
-    model's own materials (read once, however many times it is drawn)."""
+    model's own materials (read once, however many times it is drawn). Reads run in parallel (FETCHES at once).
+    `ai=False` (a room's report): the model's own render is its appearance, never a generated picture."""
     design = (task.get("spec") or {}).get("design") or {}
     meta = design.get("views") or {}
     work = meta.get("work_order") or {}
@@ -185,8 +201,8 @@ async def _order_inputs(client: httpx.AsyncClient, request: Request, task: dict[
             for view in comp.get("views") or []:
                 if isinstance(view, dict) and view.get("url"):
                     wanted.append(view["url"])
-        for url in wanted:
-            images[url] = await _drawing(client, url)
+        wanted = list(dict.fromkeys(wanted))
+        images.update(zip(wanted, await _gather(FETCHES, [_drawing(client, u) for u in wanted])))
         views = work["views"]
         render = await _picture(client, work.get("appearance_url"))
     else:
@@ -199,13 +215,14 @@ async def _order_inputs(client: httpx.AsyncClient, request: Request, task: dict[
                 images[url] = image
                 views.append({"key": key, "url": url, "width": w, "height": h, "title": LEGACY_TITLES[key], "dims": []})
         render = await _picture(client, design.get("thumbnail_url"))
-    picture, generated = await report_photos.appearance(render, get_settings(), request.app.state.openai_http)
-    textures = {}
-    for url in {m.get("mapUrl") for m in design.get("materials") or [] if m.get("mapUrl")}:
-        image = await _picture(client, url)
-        if image:
-            textures[url] = image
-    model_materials = await _model_materials(client, (design.get("source") or {}).get("model_id"))
+    if ai:
+        picture, generated = await report_photos.appearance(render, get_settings(), request.app.state.openai_http)
+    else:
+        picture, generated = render, False
+    urls = list({m.get("mapUrl") for m in design.get("materials") or [] if m.get("mapUrl")})
+    found, model_materials = await asyncio.gather(_gather(FETCHES, [_picture(client, u) for u in urls]),
+                                                  _model_materials(client, (design.get("source") or {}).get("model_id")))
+    textures = {u: image for u, image in zip(urls, found) if image}
     return {"views": views, "images": images, "appearance": picture, "appearance_ai": generated, "textures": textures, "model_materials": model_materials}
 
 
@@ -344,18 +361,20 @@ async def room_report(
     if missing:
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "piece_drawings_missing", "ids": missing, "message": "The drawings of some pieces are missing."})
     customer = await _customer(client, task.get("customer_id")) if trusted else None
-    orders = []
-    for piece in pieces:
+    saved = await asyncio.gather(*(_saved_item(client, p["item"], task.get("customer_id")) for p in pieces))
+    tasks = []
+    for piece, kept in zip(pieces, saved):
         views = next(body.views[i] for i in piece["ids"] if i in body.views)
-        item = piece_item(piece["item"], await _saved_item(client, piece["item"], task.get("customer_id")))
+        item = piece_item(piece["item"], kept)
         spec = spec_from_version({"id": piece["ids"][0], "title": item["source"]["title"]}, {"id": piece["ids"][0], "number": 1, "data": {"item": item}})
         spec["design"]["views"] = views.model_dump()
-        # the room's budget is the whole room's: never printed as each piece's own
-        one = {**task, "title": work_order.readable_title(item["source"]["title"] or task.get("title") or ""), "budget_min": None, "budget_max": None,
-               "spec": {**spec, "quantity": len(piece["ids"])}}
-        orders.append((one, await _order_inputs(client, request, one)))
-    picture = await _picture(client, body.room_url) if body.room_url else None
-    rows = [{"title": o[0]["title"], "qty": o[0]["spec"]["quantity"], "size": o[0]["spec"]["design"].get("dimensions")} for o in orders]
+        # the room's budget is the whole room's: never printed as each piece's own; each placed piece is one item
+        tasks.append({**task, "title": work_order.readable_title(item["source"]["title"] or task.get("title") or ""), "budget_min": None, "budget_max": None,
+                      "spec": {**spec, "quantity": 1}, "_count": len(piece["ids"])})
+    picture_job = _picture(client, body.room_url) if body.room_url else asyncio.sleep(0, None)
+    inputs, picture = await asyncio.gather(room_inputs(client, request, tasks), picture_job)
+    orders = list(zip(tasks, inputs))
+    rows = [{"title": t["title"], "qty": t["_count"], "size": t["spec"]["design"].get("dimensions")} for t in tasks]
     room = {"task": task, "picture": picture, "rows": rows}
     pdf = await run_in_threadpool(lambda: room_pdf(orders, lang, customer, page_link(page, task_id), room))
     return Response(pdf, media_type="application/pdf", headers={
@@ -364,10 +383,15 @@ async def room_report(
     })
 
 
-def _plan(task: dict[str, Any], lang: Literal["ar", "en"], inputs: dict[str, Any]) -> dict[str, Any]:
+async def room_inputs(client: httpx.AsyncClient, request: Request, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each room piece's inputs, ROOM_PIECES at once, without generated pictures (the piece's own render)."""
+    return await _gather(ROOM_PIECES, [_order_inputs(client, request, t, ai=False) for t in tasks])
+
+
+def _plan(task: dict[str, Any], lang: Literal["ar", "en"], inputs: dict[str, Any], **more: Any) -> dict[str, Any]:
     """work_order.plan_order on fetched inputs; 409 when a piece's component drawings are missing."""
     try:
-        return work_order.plan_order(task, lang, **inputs)
+        return work_order.plan_order(task, lang, **inputs, **more)
     except work_order.MissingDrawings as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "component_drawings_missing", "refs": list(exc.args[0]),
                                                        "message": "The component drawings of this request are incomplete."}) from exc
@@ -376,15 +400,16 @@ def _plan(task: dict[str, Any], lang: Literal["ar", "en"], inputs: dict[str, Any
 def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal["ar", "en"], customer: str | None, page_url: str | None, room: dict[str, Any] | None = None,
              log: list[Any] | None = None) -> bytes:
     """The room's report in one PDF: a page for the whole room when there is one (`room`: the request, the room's
-    picture and its pieces' rows), then each piece's full work order (its assembly, its component schedule and
-    specifications, its component drawings, its personalisation). Every piece's pages are counted before anything
-    is drawn, so the document is numbered as one and the room page points at each piece's pages."""
-    plans = [_plan(task, lang, inputs) for task, inputs in orders]
+    picture and its pieces' rows), then ONE page for every placed piece (its views, its compact component table,
+    its materials): N pieces, N + 1 pages. Identical pieces (an order's task "_count") are each their own page,
+    "name · k/n", drawn from one plan and one set of drawings."""
+    plans = [_plan(task, lang, inputs, one_page=True) for task, inputs in orders]
+    counts = [int(task.get("_count") or 1) for task, _ in orders]
     start = 2 if room else 1
     spans = []
-    for p in plans:
-        spans.append((start, start + p["total_pages"] - 1))
-        start += p["total_pages"]
+    for n in counts:
+        spans.append((start, start + n - 1))
+        start += n
     total = start - 1
     out = io.BytesIO()
     canvas = Canvas(out, pagesize=work_order.PAGE, pageCompression=1)
@@ -394,16 +419,17 @@ def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal[
         T = work_order.L[lang]
         rows = []
         for row, p, span in zip(room["rows"], plans, spans):
-            ready = (p["section"] or {}).get("ready") or {}
-            status = T[{"ready": "st_ready", "confirm": "st_confirm", "verified": "st_verified"}.get(ready.get("status"), "st_confirm")]
-            rows.append({**row, "pages": span, "status": status, "ready": ready.get("status") in ("ready", "verified")})
+            ready = p["ready"]
+            status = T[{"ready": "st_ready", "confirm": "st_confirm", "verified": "st_verified"}[ready["status"]]]
+            rows.append({**row, "pages": span, "status": status, "ready": ready["status"] in ("ready", "verified")})
         said = work_order.draw_room_page(canvas, room["task"], lang, room.get("picture"), rows, 1, total, customer)
         if log is not None:
             log.append({"room": said, "rows": rows})
-    for (task, inputs), (first, _last) in zip(orders, spans):
-        _, report = _build(task, lang, inputs, customer, page_url, canvas=canvas, pages=(first, total))
-        if log is not None:  # what each piece's pages say (for checks)
-            log.append(report)
+    for (task, inputs), plan, n, (first, _last) in zip(orders, plans, counts, spans):
+        for k in range(n):
+            one = {**task, "title": f"{task['title']} · {k + 1}/{n}"} if n > 1 else task
+            _, report = work_order.build(one, lang, **inputs, customer=customer, page_url=page_url, canvas=canvas, pages=(first + k, total), plan=plan)
+            if log is not None:  # what each piece's page says (for checks)
+                log.append(report)
     canvas.save()
     return out.getvalue()
-
