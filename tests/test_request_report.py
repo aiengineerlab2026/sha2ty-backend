@@ -70,11 +70,13 @@ def _on_the_page(report):
 
 
 @pytest.mark.parametrize("lang", ["ar", "en"])
-def test_a_simple_piece_stays_one_landscape_page(lang):
+def test_a_simple_piece_is_its_assembly_and_its_printed_schedule(lang):
     pdf, report = build("chair", lang)
-    assert len(pages(pdf)) == 1
+    assert len(pages(pdf)) == 2, "compact, but the component schedule and specifications are never left out"
     assert b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
-    assert report["pages"] == 1 and "1 / 1" in " ".join(report["texts"])
+    assert report["pages"] == 2 and report["schedule_pages"] == 1
+    assert "1 / 2" in " ".join(report["texts"]) and "2 / 2" in " ".join(report["texts"])
+    assert set(report["schedule_rows_drawn"]) == {r["ref"] for r in report["schedule"]}, "every component has its schedule row"
     _on_the_page(report)
 
 
@@ -273,7 +275,7 @@ def test_an_older_capture_still_makes_one_page_and_never_a_fake_board_thickness(
     task = copy.deepcopy(task)
     task["spec"]["design"]["views"] = legacy
     pdf, report = wo.build(task, "ar", views=[], images={})
-    assert len(pages(pdf)) == 1
+    assert len(pages(pdf)) == 2  # the legacy assembly and its schedule
     legs = next(r for r in report["schedule"] if r["name"] == "Legs")
     assert legs["kind"] == "assembly" and legs["envelope"] and "thickness" not in legs["dims"], "a fused legs envelope is an assembly, not a 44.4 cm board"
     assert legs["verify"]
@@ -291,8 +293,10 @@ def test_long_customer_instructions_are_never_cut_silently():
         views.append({**v, "url": f"u/{v['key']}"})
     task["spec"]["design"]["views"] = {"version": 11, "overall": cap["overall"], "work_order": {"complexity": "simple", "views": views, "schedule": cap["schedule"]}}
     pdf, report = wo.build(task, "ar", views=views, images=images, page_url="https://sha2ty.app/tasks/x")
-    assert len(pages(pdf)) == 1 and report["notes_cut"]
-    assert any("التكملة في الطلب الكامل" in t for t in report["texts"]), "says the rest is in the full request"
+    assert report["notes_cut"] and any("التكملة في الطلب الكامل" in t for t in report["texts"]), "the sidebar says the rest follows"
+    flowed = " ".join(report["flow_drawn"])
+    assert flowed.count("ثلاثية") == 30, "the full requirements are printed on the schedule pages, never cut"
+    assert len(pages(pdf)) == report["pages"] >= 2, "more pages rather than hidden text"
 
 
 def test_no_technical_validation_text_on_the_page(wardrobe):
@@ -467,7 +471,7 @@ def test_where_it_sits_and_the_piece_share_one_card():
     assert [v["role"] for v in report["cards"][0]["views"]] == ["context", "isolated", "section"]
     assert report["cards"][0]["ref"] == row["ref"]
     assert "مكانه" in " ".join(report["texts"]) and "القطعة" in " ".join(report["texts"])
-    assert len(pages(pdf)) == 2
+    assert len(pages(pdf)) == 3  # assembly, schedule, the component's card
     ctx, iso = report["cards"][0]["views"][0]["region"], report["cards"][0]["views"][1]["region"]
     assert ctx[0] > iso[0], "Arabic reads the location first, on the right"
     assert 0.7 < ctx[2] / iso[2] < 0.95, "about 45% for where it sits and 55% for the piece"

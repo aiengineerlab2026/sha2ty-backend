@@ -1,5 +1,6 @@
-"""The one-page carpenter work order of an implementation request (services/work_order.py), for whoever may see the
-request: its customer, the vendors it is open to (or who made an offer), and admins."""
+"""The carpenter work order of an implementation request (services/work_order.py), for whoever may see the request:
+its customer, the vendors it is open to (or who made an offer), and admins. A room request's report holds every
+piece's full work order in one PDF."""
 
 from __future__ import annotations
 
@@ -349,7 +350,9 @@ async def room_report(
         item = piece_item(piece["item"], await _saved_item(client, piece["item"], task.get("customer_id")))
         spec = spec_from_version({"id": piece["ids"][0], "title": item["source"]["title"]}, {"id": piece["ids"][0], "number": 1, "data": {"item": item}})
         spec["design"]["views"] = views.model_dump()
-        one = {**task, "title": item["source"]["title"] or task.get("title"), "spec": {**spec, "quantity": len(piece["ids"])}}
+        # the room's budget is the whole room's: never printed as each piece's own
+        one = {**task, "title": work_order.readable_title(item["source"]["title"] or task.get("title") or ""), "budget_min": None, "budget_max": None,
+               "spec": {**spec, "quantity": len(piece["ids"])}}
         orders.append((one, await _order_inputs(client, request, one)))
     picture = await _picture(client, body.room_url) if body.room_url else None
     rows = [{"title": o[0]["title"], "qty": o[0]["spec"]["quantity"], "size": o[0]["spec"]["design"].get("dimensions")} for o in orders]
@@ -361,18 +364,46 @@ async def room_report(
     })
 
 
-def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal["ar", "en"], customer: str | None, page_url: str | None, room: dict[str, Any] | None = None) -> bytes:
-    """The room's report in one PDF, one page a model (its assembly page with its sizes and materials), after a page
-    for the whole room when there is one (`room`: the request, the room's picture and its pieces' rows)."""
-    total = len(orders) + (1 if room else 0)
+def _plan(task: dict[str, Any], lang: Literal["ar", "en"], inputs: dict[str, Any]) -> dict[str, Any]:
+    """work_order.plan_order on fetched inputs; 409 when a piece's component drawings are missing."""
+    try:
+        return work_order.plan_order(task, lang, **inputs)
+    except work_order.MissingDrawings as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "component_drawings_missing", "refs": list(exc.args[0]),
+                                                       "message": "The component drawings of this request are incomplete."}) from exc
+
+
+def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal["ar", "en"], customer: str | None, page_url: str | None, room: dict[str, Any] | None = None,
+             log: list[Any] | None = None) -> bytes:
+    """The room's report in one PDF: a page for the whole room when there is one (`room`: the request, the room's
+    picture and its pieces' rows), then each piece's full work order (its assembly, its component schedule and
+    specifications, its component drawings, its personalisation). Every piece's pages are counted before anything
+    is drawn, so the document is numbered as one and the room page points at each piece's pages."""
+    plans = [_plan(task, lang, inputs) for task, inputs in orders]
+    start = 2 if room else 1
+    spans = []
+    for p in plans:
+        spans.append((start, start + p["total_pages"] - 1))
+        start += p["total_pages"]
+    total = start - 1
     out = io.BytesIO()
     canvas = Canvas(out, pagesize=work_order.PAGE, pageCompression=1)
     canvas.setTitle(f"Sha2ty: {(room or {}).get('task', {}).get('title') or ''}")
     canvas.setAuthor("Sha2ty")
     if room:
-        work_order.draw_room_page(canvas, room["task"], lang, room.get("picture"), room["rows"], 1, total, customer)
-    for n, (task, inputs) in enumerate(orders, start=total - len(orders) + 1):
-        _build(task, lang, inputs, customer, page_url, canvas=canvas, pages=(n, total), one_page=True)
+        T = work_order.L[lang]
+        rows = []
+        for row, p, span in zip(room["rows"], plans, spans):
+            ready = (p["section"] or {}).get("ready") or {}
+            status = T[{"ready": "st_ready", "confirm": "st_confirm", "verified": "st_verified"}.get(ready.get("status"), "st_confirm")]
+            rows.append({**row, "pages": span, "status": status, "ready": ready.get("status") in ("ready", "verified")})
+        said = work_order.draw_room_page(canvas, room["task"], lang, room.get("picture"), rows, 1, total, customer)
+        if log is not None:
+            log.append({"room": said, "rows": rows})
+    for (task, inputs), (first, _last) in zip(orders, spans):
+        _, report = _build(task, lang, inputs, customer, page_url, canvas=canvas, pages=(first, total))
+        if log is not None:  # what each piece's pages say (for checks)
+            log.append(report)
     canvas.save()
     return out.getvalue()
 

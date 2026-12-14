@@ -147,16 +147,36 @@ class WorkRow(BaseModel):
     verify: bool = False
     envelope: bool = False
     group: str = Field(default="structure", max_length=20)
+    # what the component does (frontend workOrder.roleOf) and its readable name, both languages
+    role: str | None = Field(default=None, max_length=30)
+    label: str | None = Field(default=None, max_length=200)
+    label_ar: str | None = Field(default=None, max_length=200)
 
 
 class WorkSpec(BaseModel):
     """A construction fact the design states (frontend workOrder.constructionSpecs); value None: to be specified."""
 
     key: Literal["hinged_doors", "sliding_doors", "hinge_side", "drawers", "drawer_box", "handles", "locks", "plinth", "back_panel", "shelves", "compartment",
-                 "open_clearance", "drawer_clearance", "runners", "edge_banding", "hinge_count"]
+                 "open_clearance", "drawer_clearance", "runners", "edge_banding", "hinge_count",
+                 "overall", "seat_height", "seat", "armrest", "backrest", "base_frame", "legs", "cushions", "upholstery", "foam", "tabletop", "apron",
+                 "decoration", "mattress", "headboard", "side_rail", "footboard", "mattress_support"]
     value: float | str | None = None
     ref: str | None = Field(default=None, max_length=200)
     extra: float | None = None
+    # labelled sizes (cm; t in mm): w, d, h, l, t, a (cross-section)
+    size: dict[Literal["w", "d", "h", "l", "t", "a"], float] | None = None
+
+
+class WorkValidation(BaseModel):
+    """What the capture checked (frontend captureViews CaptureValidation): measured and drawn, never "verified"."""
+
+    family: str = Field(max_length=20)
+    scale_known: bool = True
+    requested: dict[str, float] | None = None
+    measured: dict[str, float] | None = None
+    undrawn: list[str] = Field(default_factory=list, max_length=500)
+    unmarked: list[str] = Field(default_factory=list, max_length=500)
+    estimated: list[str] = Field(default_factory=list, max_length=500)
 
 
 class WorkDetail(BaseModel):
@@ -191,6 +211,8 @@ class WorkComponent(BaseModel):
 
 class WorkOrder(BaseModel):
     complexity: Literal["simple", "medium", "complex"]
+    family: Literal["sofa", "chair", "table", "ottoman", "bed", "storage", "other"] | None = None
+    validation: WorkValidation | None = None
     specs: list[WorkSpec] = Field(default_factory=list, max_length=200)
     views: list[WorkView] = Field(min_length=1, max_length=4)
     appearance_url: str | None = Field(default=None, max_length=1000)

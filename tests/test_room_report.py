@@ -66,21 +66,42 @@ def _order(name: str):
     return task, {"views": views, "images": images, "appearance": base64.b64decode(cap["appearance"]), "appearance_ai": False, "textures": {}, "model_materials": {}}
 
 
-def test_the_room_report_is_a_room_page_then_one_page_a_model():
-    room = {"task": {"id": "4f2a9c10-0000-0000-0000-000000000000", "title": "Classic Salon", "location": "New Cairo"},
+def test_the_room_report_is_the_room_page_then_each_pieces_full_work_order():
+    room = {"task": {"id": "4f2a9c10-0000-0000-0000-000000000000", "title": "Classic Salon", "location": "New Cairo", "budget_max": 90000},
             "picture": base64.b64decode(load("chair")[1]["appearance"]),
             "rows": [{"title": "Chair", "qty": 6, "size": {"width": 0.5, "depth": 0.55, "height": 0.9}}, {"title": "Wardrobe", "qty": 1, "size": None}]}
-    pdf = room_pdf([_order("chair"), _order("wardrobe")], "en", None, None, room)
+    alone = [wo.plan_order(*_order(name)[:1], "en", **_order(name)[1])["total_pages"] for name in ("chair", "wardrobe")]
+    log: list = []
+    pdf = room_pdf([_order("chair"), _order("wardrobe")], "en", None, None, room, log)
     assert pdf.startswith(b"%PDF") and pdf.count(b"%%EOF") == 1
-    assert len(pages(pdf)) == 3  # the room, then each model on one page (the wardrobe alone has component pages)
-    assert len(pages(build("wardrobe")[0])) > 1
+    assert len(pages(pdf)) == 1 + sum(alone), "the room page, then every page of each piece: nothing dropped to fit one page"
+    assert alone[1] > 2, "the wardrobe keeps its schedule and component pages"
+    rows = log[0]["rows"]
+    assert [r["pages"] for r in rows] == [(2, 1 + alone[0]), (2 + alone[0], 1 + sum(alone))], "the room page points at each piece's pages"
+    total = 1 + sum(alone)
+    labels = [t for report in log[1:] for t in report["texts"] if re.search(rf"\b\d+ / {total}\b", t)]
+    numbers = sorted({int(m) for t in labels for m in re.findall(rf"\b(\d+) / {total}\b", t)})
+    assert numbers == list(range(2, total + 1)), "one document, numbered once, in order"
 
 
-def test_a_model_page_alone_keeps_its_sizes_on_the_drawing_and_its_place_in_the_document():
+def test_the_room_page_names_each_piece_readably_with_its_pages_and_the_total_budget_once():
+    task = {"id": "4f2a9c10-0000-0000-0000-000000000000", "title": "Classic Salon", "budget_min": 60000, "budget_max": 90000, "deadline": "2027-02-01"}
+    rows = [{"title": "01_classic_two_seater_sofa", "qty": 2, "size": {"width": 1.8, "depth": 0.85, "height": 0.95}, "pages": (2, 5), "status": "Ready for quotation", "ready": True}]
+    said = " ".join(wo.draw_room_page(Canvas(io.BytesIO(), pagesize=wo.PAGE), task, "en", None, rows, 1, 9, "Mona"))
+    assert "Classic two seater sofa" in said and "01_classic" not in said
+    assert "2–5" in said and "180 × 85 × 95" in said
+    assert said.count("Total room budget") == 1 and "Mona" in said and "#4F2A9C10" in said
+    task_, inputs = _order("chair")
+    task_ = {**task_, "budget_min": None, "budget_max": None}
+    _, report = wo.build(task_, "en", **inputs)
+    assert not any("Budget" in t for t in report["texts"]), "a piece of the room never shows the room's budget as its own"
+
+
+def test_a_model_keeps_its_place_in_the_document():
     task, inputs = _order("wardrobe")
-    _, report = wo.build(task, "en", **inputs, canvas=Canvas(io.BytesIO(), pagesize=wo.PAGE), pages=(3, 5), one_page=True)
-    assert report["pages"] == 1
-    assert any(re.search(r"\b3 / 5\b", text) for text in report["texts"])
+    _, report = wo.build(task, "en", **inputs, canvas=Canvas(io.BytesIO(), pagesize=wo.PAGE), pages=(3, 12))
+    assert report["pages"] > 1
+    assert any(re.search(r"\b3 / 12\b", text) for text in report["texts"]) and any(re.search(r"\b4 / 12\b", text) for text in report["texts"])
 
 
 def test_lights_and_appliances_are_not_in_the_carpenters_report():

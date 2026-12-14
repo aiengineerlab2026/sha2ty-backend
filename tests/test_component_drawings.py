@@ -122,7 +122,7 @@ def test_component_drawings_survive_validation_storage_retrieval_and_the_pdf(env
     pdf = response.content
     assert drawn == [c["ref"] for c in CAPTURE["components"]], "each component's own picture, matched by its reference"
     assert all(storage.reads.get(f"{FOLDER}/{c['ref']}.png") for c in CAPTURE["components"]), "every component picture read"
-    assert len(re.findall(rb"/Type /Page\b[^s]", pdf)) == 1 + math.ceil(len(CAPTURE["components"]) / 4), "assembly page, then about four per page"
+    assert len(re.findall(rb"/Type /Page\b[^s]", pdf)) == 2 + math.ceil(len(CAPTURE["components"]) / 4), "assembly page, the schedule page, then about four drawings a page"
     assert b"/MediaBox [ 0 0 841.8898 595.2756 ]" in pdf
     assert _image_count(pdf) >= len(CAPTURE["components"]) + len(CAPTURE["views"]), "the component pictures are embedded"
 
@@ -172,4 +172,4 @@ def test_the_browser_capture_sent_with_the_download_is_used(env):
     task = _request_with_views(client, stale)
     response = client.post(f"/api/tasks/{task['id']}/report?lang=en", json={"views": views}, headers={"x-admin-token": "admin"})
     assert response.status_code == 200, response.text
-    assert len(re.findall(rb"/Type /Page\b[^s]", response.content)) == 5
+    assert len(re.findall(rb"/Type /Page\b[^s]", response.content)) == 6  # assembly, schedule, four of drawings
