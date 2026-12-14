@@ -1,5 +1,12 @@
-"""The carpenter work order: A4 landscape. One assembly page, and further pages of component drawings when the
-piece needs them (a simple piece stays on the one page).
+"""The carpenter work order: A4 landscape. An assembly page, the component schedule and specifications (as many
+pages as they need), then component drawings when the piece needs them, then any personalisation. A room request
+prints every piece's full work order after a page for the whole room, numbered as one document (api/reports.py).
+
+The report follows the piece's furniture family (frontend lib/designs/workOrder.ts familyOf): a sofa, chair, table,
+ottoman or bed gets its own construction details (seat, armrests, backrest, frame, legs, cushions, tabletop,
+mattress space…), never a cabinet's handles, shelves, compartments or edge banding unless it really opens. Its
+readiness (ready for quotation, specification to confirm, verified) is computed from what was measured and
+specified, never from the geometry alone.
 
 Layout of the assembly page (planned before anything is drawn):
   header     logo, "Furniture Work Order", reference, the piece's name and its QUANTITY, date, deadline, place,
@@ -49,6 +56,7 @@ from app.services.request_report import AMBER, LINE, MUTED, NAVY, WHITE, WOOD_TY
 
 Lang = Literal["ar", "en"]
 PW, PH = landscape(A4)  # 841.9 × 595.3 pt
+PAGE = (PW, PH)
 MARGIN = 8 / 25.4 * 72  # 8 mm print-safe
 INNER = HexColor("#334155")
 DIM = HexColor("#0F2A4A")
@@ -130,6 +138,84 @@ L: dict[str, dict[str, str]] = {
         "m_drawn": "بالرسم {mm} مم", "est_photo": "تقديري من الصورة", "m_more": "+{n} خامات أخرى",
     },
 }
+
+# The manufacturing schedule, the family's construction details, materials by where they come from, and the
+# report's readiness (pages after the assembly).
+L["en"].update({
+    "sched_title": "Component schedule and specifications", "c_id": "ID", "c_part": "Component", "c_per": "Qty / item", "c_total": "Total qty",
+    "c_dims": "Dimensions", "c_mat": "Material", "tbc": "To be confirmed", "sched_cont": "Component schedule (continued)",
+    "sp_overall": "Overall (W × D × H)", "sp_seat_height": "Seat height", "sp_seat": "Seat (W × D)", "sp_armrest": "Armrests",
+    "sp_backrest": "Backrest", "sp_base_frame": "Wooden base frame", "sp_legs": "Legs", "sp_cushions": "Cushions", "sp_upholstery": "Upholstery",
+    "sp_foam": "Foam (density, thickness)", "sp_tabletop": "Tabletop", "sp_apron": "Aprons / support rails", "sp_decoration": "Decorative components",
+    "sp_mattress": "Mattress space", "sp_headboard": "Headboard", "sp_side_rail": "Side rails", "sp_footboard": "Footboard",
+    "sp_mattress_support": "Base and mattress support", "s_w": "W", "s_d": "D", "s_h": "H", "s_l": "L", "s_t": "Thk.", "s_a": "section", "s_n": "{n} ×",
+    "src_chosen": "Customer-confirmed", "src_model": "Model-derived estimate", "src_missing": "Missing — confirm with the customer",
+    "mat_none": "No material is specified for these components.", "m_appearance": "appearance only, not a structural wood type",
+    "ready_title": "Manufacturing readiness", "st_ready": "Ready for quotation", "st_confirm": "Requires specification confirmation",
+    "st_verified": "Manufacturing details verified", "is_scale": "The model's real scale is not known: confirm every size.",
+    "is_size": "Requested and drawn sizes differ: {what}.", "is_undrawn": "No drawing for {refs}.", "is_unmarked": "Not numbered on the assembly (see their own drawings): {refs}.",
+    "is_estimated": "Envelope or estimated sizes, not cutting sizes: {refs}.", "is_mat_missing": "No material for {refs}.",
+    "is_mat_est": "Materials estimated from the model (confirm): {refs}.", "is_specs": "To be confirmed: {what}.",
+    "is_hidden": "Measured: the visible geometry of the 3D model. Not in the model: internal structure, joinery and hidden frames — the maker confirms them.",
+    "family": "Furniture type", "fam_sofa": "Sofa / salon seating", "fam_chair": "Chair / armchair", "fam_table": "Table", "fam_ottoman": "Ottoman / bench",
+    "fam_bed": "Bed", "fam_storage": "Wardrobe / storage", "fam_other": "Furniture",
+    "assembly_foot_family": "Overall sizes on the elevations, component numbers on the perspective. The schedule and each component follow.",
+    "pages_col": "Pages", "total_budget": "Total room budget", "status_col": "Status", "room_ref": "Request",
+})
+L["ar"].update({
+    "sched_title": "جدول المكونات والمواصفات", "c_id": "الرقم", "c_part": "المكون", "c_per": "للقطعة", "c_total": "الإجمالي",
+    "c_dims": "المقاسات", "c_mat": "الخامة", "tbc": "يُؤكد لاحقًا", "sched_cont": "جدول المكونات (تكملة)",
+    "sp_overall": "المقاس الكلي (عرض × عمق × ارتفاع)", "sp_seat_height": "ارتفاع المقعد", "sp_seat": "المقعد (عرض × عمق)", "sp_armrest": "مساند الذراع",
+    "sp_backrest": "الظهر", "sp_base_frame": "هيكل القاعدة الخشبي", "sp_legs": "الأرجل", "sp_cushions": "الوسائد", "sp_upholstery": "التنجيد",
+    "sp_foam": "الإسفنج (الكثافة والسُمك)", "sp_tabletop": "سطح الطاولة", "sp_apron": "الأحزمة والعوارض", "sp_decoration": "الحليات الزخرفية",
+    "sp_mattress": "مساحة المرتبة", "sp_headboard": "لوح الرأس", "sp_side_rail": "جوانب السرير", "sp_footboard": "لوح القدم",
+    "sp_mattress_support": "القاعدة وحامل المرتبة", "s_w": "عرض", "s_d": "عمق", "s_h": "ارتفاع", "s_l": "طول", "s_t": "سُمك", "s_a": "مقطع", "s_n": "{n} ×",
+    "src_chosen": "اختيار العميل", "src_model": "تقديري من النموذج", "src_missing": "غير محددة — تُؤكد مع العميل",
+    "mat_none": "لم تُحدد خامة لهذه المكونات.", "m_appearance": "مظهر فقط، وليس نوع الخشب الإنشائي",
+    "ready_title": "جاهزية التنفيذ", "st_ready": "جاهز للتسعير", "st_confirm": "يحتاج تأكيد المواصفات", "st_verified": "تفاصيل التنفيذ مؤكدة",
+    "is_scale": "مقياس النموذج الحقيقي غير معروف: تُؤكد كل المقاسات.", "is_size": "المقاس المطلوب يختلف عن المرسوم: {what}.",
+    "is_undrawn": "لا يوجد رسم لـ {refs}.", "is_unmarked": "غير مرقّم على التجميع (انظر رسمه الخاص): {refs}.",
+    "is_estimated": "مقاس كلي أو تقديري وليس مقاس قص: {refs}.", "is_mat_missing": "لا توجد خامة لـ {refs}.",
+    "is_mat_est": "خامات تقديرية من النموذج (تُؤكد): {refs}.", "is_specs": "يُؤكد لاحقًا: {what}.",
+    "is_hidden": "المقاس: الشكل الظاهر للنموذج ثلاثي الأبعاد. غير موجود في النموذج: الهيكل الداخلي والتعشيق والإطارات المخفية — يؤكدها الصانع.",
+    "family": "نوع القطعة", "fam_sofa": "كنبة / صالون", "fam_chair": "كرسي / فوتيه", "fam_table": "طاولة", "fam_ottoman": "بف / بنش",
+    "fam_bed": "سرير", "fam_storage": "دولاب / تخزين", "fam_other": "أثاث",
+    "assembly_foot_family": "المقاسات الكلية على المساقط، وأرقام المكونات على المنظور. الجدول وكل مكون في الصفحات التالية.",
+    "pages_col": "الصفحات", "total_budget": "ميزانية الغرفة الكلية", "status_col": "الحالة", "room_ref": "الطلب",
+})
+
+# The furniture family when the capture predates it (frontend workOrder.familyOf: the same words, in the same order).
+FAMILY_WORDS = [
+    ("storage", re.compile(r"wardrobe|cupboard|closet|cabinet|dresser|sideboard|buffet|bookcase|bookshelf|nightstand|bedside|commode|chest of|tv ?unit|خزانة|دولاب|نيش|كومود|بوفيه|مكتبة|تسريحة|شيفونيرة|جزامة", re.I)),
+    ("ottoman", re.compile(r"ottoman|pouf|puff|footstool|foot ?rest|bench|stool|بف|بوف|بنش|تابوريه", re.I)),
+    ("chair", re.compile(r"chair|armchair|fauteuil|كرسي|كراسي|كرسى|فوتيه|فوتيي", re.I)),
+    ("sofa", re.compile(r"sofa|couch|settee|loveseat|salon|sectional|seater|كنبة|كنب|أريكة|اريكة|ركنة|صالون|انتريه|أنتريه", re.I)),
+    ("bed", re.compile(r"\bbed\b|bedframe|bed ?frame|سرير|تخت", re.I)),
+    ("table", re.compile(r"table|desk|console|ترابيزة|طاولة|سفرة|مكتب|طربيزة", re.I)),
+]
+# A cabinet's details: never printed for a family piece that does not open (an older capture's misreadings).
+CABINET_SPECS = {"hinged_doors", "sliding_doors", "hinge_side", "hinge_count", "drawers", "drawer_box", "runners", "handles", "locks", "plinth",
+                 "back_panel", "shelves", "compartment", "open_clearance", "drawer_clearance", "edge_banding"}
+
+
+def family_of(design: dict[str, Any], wo: dict[str, Any], meta: dict[str, Any]) -> str:
+    """The capture's family; for an older capture, read from the title and the part names like the frontend does."""
+    if wo.get("family"):
+        return str(wo["family"])
+    names = " ".join(str(r.get("name") or "") for r in wo.get("schedule") or meta.get("parts") or [])
+    for text in (design.get("title") or "", (design.get("source") or {}).get("title") or "", names):
+        text = re.sub(r"[_\-.]+", " ", str(text))
+        for family, words in FAMILY_WORDS:
+            if words.search(text):
+                return family
+    return "storage" if (meta.get("opened") or 0) else "other"
+
+
+def readable_title(name: str) -> str:
+    """A file-like name as words: "01_classic_two_seater_sofa" → "Classic two seater sofa"."""
+    text = re.sub(r"^\d+[\s_\-.]*", "", str(name or ""))
+    return _readable(text) if text else str(name or "")
+
 
 # Egyptian workshop words for the parts a schedule names (the capture's own names are kept when they are specific).
 SHOP_AR = [
@@ -1027,14 +1113,14 @@ def _draw_paired_card(c: Canvas, sh: Sheet, box: tuple[float, float, float, floa
 
 
 def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images: dict[str, bytes], schedule: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, rtl: bool,
-                       textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None) -> None:
+                       textures: dict[str, bytes] | None = None, report: dict[str, Any] | None = None, first: int = 1) -> None:
     """Each piece framed on itself, its materials beside it. Four a page only when they stay readable."""
     by_ref = {r.get("ref"): r for r in schedule}
     estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
     cards = report.setdefault("cards", []) if report is not None else []
     pages = component_pages(shots)
     for i, chunk in enumerate(pages):
-        page_no = i + 2
+        page_no = first + i + 1
         hy = PH - MARGIN - 22
         c.setFillColor(AMBER)
         c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
@@ -1099,7 +1185,7 @@ def draw_context_pages(c: Canvas, sh: Sheet, shots: list[dict[str, Any]], images
         c.showPage()
 
 
-def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int) -> None:
+def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: Lang, T: dict[str, str], mat_of: dict[str, str], mats: list[dict[str, Any]], title: str, ref: str, total: int, first: int = 1) -> None:
     """Further landscape pages, 4–6 component drawings each (fewer on a short last page, drawn larger)."""
     names = {m["ref"]: m for m in mats}
     estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
@@ -1107,7 +1193,7 @@ def draw_piece_pages(c: Canvas, sh: Sheet, pieces: list[dict[str, Any]], lang: L
     pages = math.ceil(len(pieces) / per)
     for i in range(pages):
         chunk = pieces[i * per:(i + 1) * per]
-        page_no = i + 2
+        page_no = first + i + 1
         hx, hy = MARGIN, PH - MARGIN - 22
         c.setFillColor(AMBER)
         c.rect(MARGIN, PH - MARGIN - 1.4, PW - 2 * MARGIN, 1.4, stroke=0, fill=1)
@@ -1255,6 +1341,13 @@ def regions(complexity: str, n_views: int) -> dict[str, Any]:
     views: list[tuple[float, float, float, float]] = []
     if n_views <= 1:
         views = [(x0, main_y, draw_w, main_h)]
+    elif n_views >= 4:
+        # a perspective with the component numbers, beside the front elevation over the side and top ones
+        a = draw_w * 0.5 - 2
+        half = (main_h - 4) / 2
+        rw = draw_w - a - 4
+        views = [(x0, main_y, a, main_h), (x0 + a + 4, main_y + half + 4, rw, half), (x0 + a + 4, main_y, (rw - 4) / 2, half),
+                 (x0 + a + 4 + (rw - 4) / 2 + 4, main_y, (rw - 4) / 2, half)]
     elif n_views >= 3 and complexity != "complex":
         # A third view only when the capture asked for one (a part the two main views cannot show).
         a = draw_w * 0.62 - 3
@@ -1472,22 +1565,23 @@ def size_text(row: dict[str, Any], T: dict[str, str], chosen_mm: float | None = 
     d, kind = row.get("dims") or {}, row.get("kind")
     cm, mm = T["cm"], T["mm"]
     if kind == "board":
-        text = f"{num(d['length'])} × {num(d['width'])} {cm} · {num(d['thickness'])} {mm}"
+        text = f"{T['L']} {num(d['length'])} × {T['w']} {num(d['width'])} {cm} · {T['thk']} {num(d['thickness'])} {mm}"
         if chosen_mm and abs(float(chosen_mm) - float(d["thickness"])) >= 1:
             text += f" ({T['chosen_mm'].format(mm=num(float(chosen_mm)))})"
         return text
     if kind == "leg":
         cross = f"{num(d['cross_a'])}×{num(d['cross_b'])}" if abs(d.get("cross_a", 0) - d.get("cross_b", 0)) > 0.05 else f"{num(d['cross_a'])}×{num(d['cross_a'])}"
-        return f"{T['L']} {num(d['length'])} · {cross} {cm}"
+        return f"{T['L']} {num(d['length'])} · {T['cross']} {cross} {cm}"
     if kind == "glass":
-        return f"{num(d['width'])} × {num(d['height'])} {cm} · {num(d['thickness'])} {mm}"
+        return f"{T['w']} {num(d['width'])} × {T['h']} {num(d['height'])} {cm} · {T['thk']} {num(d['thickness'])} {mm}"
     if kind == "hardware":
         return f"{T['L']} {num(d['length'])} {cm}" if d.get("length") else T["set"]
     if kind == "upholstery":
         names = {"width": T["width"], "height": T["height"], "depth": T["depth"], "thickness": T["thk"]}
         bits = [f"{names[key]} {num(d[key])}" for key in ("width", "height", "depth", "thickness") if d.get(key)]
         return f"{T['uph']}: " + " · ".join(bits) + f" {cm}"
-    text = f"{num(d.get('width', 0))} × {num(d.get('height', 0))} × {num(d.get('depth', 0))} {cm}"
+    # an envelope reads W × D × H like the furniture's own; a measured piece the same, labelled
+    text = f"{T['w']} {num(d.get('width', 0))} × {T['d']} {num(d.get('depth', 0))} × {T['h']} {num(d.get('height', 0))} {cm}"
     return f"{text} ({T['envelope']})" if row.get("envelope") else text
 
 
@@ -1507,9 +1601,20 @@ def _readable(name: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def shop_name(row: dict[str, Any], lang: Lang) -> str:
+SEATING_AR = [
+    (r"arm", "مسند الذراع"), (r"back", "الظهر"), (r"cushion|pad", "وسادة"), (r"seat", "المقعد"), (r"\blegs?\b|feet|foot", "رجل"),
+    (r"rail|frame|base|apron|stretcher|support", "هيكل / عارضة"), (r"head ?board", "لوح الرأس"), (r"foot ?board", "لوح القدم"), (r"top", "السطح"),
+    (r"ornament|carv|decor|gold|trim|handle|knob|ring", "حلية زخرفية"),
+]
+
+
+def shop_name(row: dict[str, Any], lang: Lang, family: str | None = None) -> str:
     """The component's name as the workshop says it. A row of several parts is named for all of them ("Side
     panels", "Top and bottom panels"), never after the first one ("Left side panel × 2")."""
+    # the capture's own readable name (by what the part does in its family), when it gave one
+    label = row.get("label_ar") if lang == "ar" else row.get("label")
+    if label:
+        return str(label)
     names = [_readable(n) for n in row.get("names") or [] if n]
     if len(set(names)) > 1:
         for test, (ar, en) in GROUP_NAMES:
@@ -1524,10 +1629,48 @@ def shop_name(row: dict[str, Any], lang: Lang) -> str:
         return own
     text = (row.get("name") or "").lower().replace("_", " ")
     side = " يمين" if "right" in text else " شمال" if "left" in text else ""
-    for pattern, word in SHOP_AR:
+    family = family or row.get("_family")
+    for pattern, word in (SEATING_AR if family and family != "storage" else SHOP_AR):
         if re.search(pattern, text):
             return word + side
     return own or row.get("name") or row.get("ref")
+
+
+FAMILY_SPEC_KEYS = {"overall", "seat_height", "seat", "armrest", "backrest", "base_frame", "legs", "cushions", "upholstery", "foam", "tabletop", "apron",
+                    "decoration", "mattress", "headboard", "side_rail", "footboard", "mattress_support"}
+
+
+def size_bits(size: dict[str, Any], T: dict[str, str]) -> str:
+    """Labelled sizes, W × D × H first (cm), then a length or a section, then a thickness (mm)."""
+    cm_bits = [f"{T['s_' + k]} {num(float(size[k]))}" for k in ("w", "d", "h", "l") if size.get(k)]
+    text = " × ".join(cm_bits) + (f" {T['cm']}" if cm_bits else "")
+    if size.get("a"):
+        text += f"{' · ' if text else ''}{T['s_a']} {num(float(size['a']))} {T['cm']}"
+    if size.get("t"):
+        text += f"{' · ' if text else ''}{T['s_t']} {num(float(size['t']))} {T['mm']}"
+    return text
+
+
+def family_spec_line(spec: dict[str, Any], T: dict[str, str]) -> str:
+    """One family construction detail: its measured sizes, its count, its components; "to be confirmed" when the
+    model cannot tell it (never a made-up value)."""
+    k, v, size, ref = spec.get("key"), spec.get("value"), spec.get("size") or {}, spec.get("ref")
+    label = T[f"sp_{k}"]
+    words = {"fabric": T["fabric"], "leather": T["fabric"], "wood": T["solid"], "paint": T["paint"], "glass": T["glass"], "metal": T["metal"]}
+    if k == "seat_height":
+        body = f"{num(float(v))} {T['cm']}" if isinstance(v, (int, float)) else T["tbc"]
+    elif size:
+        count = T["s_n"].format(n=int(v)) + " " if isinstance(v, (int, float)) and k in ("legs", "cushions", "armrest", "side_rail", "apron") and v > 1 else ""
+        body = count + size_bits(size, T)
+        if isinstance(v, str) and v in words:
+            body += f" · {words[v]}"
+    elif isinstance(v, (int, float)):
+        body = str(int(v))
+    elif isinstance(v, str) and v:
+        body = words.get(v, v)
+    else:
+        body = T["tbc"]
+    return f"{label}: {body}" + (f" ({ref})" if ref and body != T["tbc"] else "")
 
 
 def spec_lines(specs: list[dict[str, Any]], T: dict[str, str], lang: Lang) -> list[str]:
@@ -1548,6 +1691,8 @@ def spec_lines(specs: list[dict[str, Any]], T: dict[str, str], lang: Lang) -> li
             out.append(f"{T['sp_drawer_box']}: {v} {T['cm']}" + (f" × {num(float(extra))}" if extra and extra > 1 else "") + (f" ({ref})" if ref else ""))
         elif k in ("handles", "locks"):
             out.append(T[f"sp_{k}"].format(n=v) + (f" ({T['L']} {num(float(extra))} {T['cm']})" if extra else ""))
+        elif k in FAMILY_SPEC_KEYS:
+            out.append(family_spec_line(s_, T))
         elif v is None:
             out.append(f"{T[f'sp_{k}']}: {T['tbd']}")
         else:
@@ -1738,35 +1883,40 @@ def _columns(rows: list[Any]) -> list[list[Any]]:
     return _balanced(rows, [1.0] * len(rows), 2 if len(rows) > 6 else 1)
 
 
-def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]] | None = None, images: dict[str, bytes] | None = None,
-          appearance: bytes | None = None, appearance_ai: bool = False, textures: dict[str, bytes] | None = None, customer: str | None = None,
-          page_url: str | None = None, now: datetime | None = None, model_materials: dict[str, dict[str, Any]] | None = None) -> tuple[bytes, dict[str, Any]]:
-    """(the PDF: A4 landscape, one assembly page plus component pages when the piece needs them; the layout report).
-    `model_materials`: the source model's own record per part (its category, finish and colour), used where the
-    customer chose nothing."""
+def plan_order(task: dict[str, Any], lang: Lang = "ar", *, images: dict[str, bytes] | None = None, model_materials: dict[str, dict[str, Any]] | None = None,
+               one_page: bool = False, **_: Any) -> dict[str, Any]:
+    """Everything a piece's work order is drawn from, and its page count, before anything is drawn: the room's
+    report numbers its whole document from these. Raises MissingDrawings like build."""
     T = L[lang]
-    rtl = lang == "ar"
+    images = images or {}
     spec = task.get("spec") or {}
     design = spec.get("design") or {}
     meta = design.get("views") or {}
     wo = meta.get("work_order") or {}
     quantity = int(spec.get("quantity") or 1)
-    images = images or {}
-    textures = textures or {}
-
     schedule = [dict(r) for r in (wo.get("schedule") or legacy_schedule(meta.get("parts") or []))]
     colors = {p.get("id"): p.get("color") for p in meta.get("parts") or []}
     mats, mat_of = materials_of(design, schedule, colors, lang, model_materials)
     complexity = wo.get("complexity") or ("complex" if (meta.get("opened") or 0) else "medium")
-    shown_views = views or []
-    specs = spec_lines(wo.get("specs") or [], T, lang)
-    note = (task.get("description") or "").strip()
-    # A simple piece stays on one page. Complex furniture, and a medium piece with more than four parts to cut,
-    # gets component drawings instead of crowding those sizes onto the assembly. When the capture rendered each
-    # piece in place on the model, those pictures are the component pages (about four per page).
-    # A capture that draws components in place never falls back to generic diagrams: every cut piece needs its picture.
+    family = family_of(design, wo, meta)
+    for row in schedule:  # every name on every page read for this family (a sofa's back is no cabinet back panel)
+        row["_family"] = family
+    raw_specs = list(wo.get("specs") or [])
+    if family != "storage" and not (meta.get("opened") or 0):
+        # an older capture read a sofa's ornaments as handles and its frame as shelves: no cabinet detail on a piece
+        # that does not open
+        raw_specs = [x for x in raw_specs if x.get("key") not in CABINET_SPECS]
+    spec_text = spec_lines(raw_specs, T, lang)
+    requested = centimetres(design.get("dimensions") or {})
+    measured = {k: float(v) for k, v in (meta.get("overall") or {}).items() if k in ("width", "height", "depth") and v}
+    # A capture that scaled the model up to centimetres stored as metres: every axis is about 100× the real piece.
+    if requested and measured and all(k in measured and requested[k] > 0 and 50 < measured[k] / requested[k] < 150 for k in requested):
+        measured = {k: measured[k] / 100 for k in measured}
+    # Component drawings: complex furniture, and a medium piece with more than four parts to cut, gets them instead
+    # of crowding those sizes onto the assembly. A capture that rendered each piece in place has those pictures as
+    # its component pages, and never falls back to generic diagrams: every cut piece needs its picture.
     cut = manufacturing_rows(schedule)
-    contextual = bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION)
+    contextual = not one_page and (bool(wo.get("components")) or (bool(wo) and int(meta.get("version") or 1) >= CONTEXT_VERSION))
     shots: list[dict[str, Any]] = []
     if contextual:
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1776,23 +1926,55 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         if missing:
             raise MissingDrawings(missing)
         shots = [comp for r in cut for comp in grouped.get(r.get("ref")) or []]
-    draw_pieces = not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
+    draw_pieces = not one_page and not contextual and bool(cut) and (complexity == "complex" or (complexity != "simple" and len(cut) > 4))
     page_pieces = cut if draw_pieces else []
-    total_pages = 1 + (len(component_pages(shots)) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0)
-    personal = design.get("personalisation") or None
-    if personal:
-        total_pages += 1  # the personalised text and lighting, on a page of their own
+    # Every piece has its printed schedule and specifications (the assembly page alone when `one_page`).
+    section = None if one_page or not schedule else schedule_section(task, wo, meta, schedule, mats, mat_of, raw_specs, spec_text, requested, measured, family, lang)
+    sched_pages = len(section["plan"]) if section else 0
+    personal = None if one_page else design.get("personalisation") or None
+    total_pages = 1 + sched_pages + (len(component_pages(shots)) if shots else math.ceil(len(page_pieces) / 6) if page_pieces else 0) + (1 if personal else 0)
+    return {"spec": spec, "design": design, "meta": meta, "wo": wo, "quantity": quantity, "schedule": schedule, "mats": mats, "mat_of": mat_of,
+            "complexity": complexity, "family": family, "spec_text": spec_text, "requested": requested, "measured": measured, "cut": cut, "shots": shots,
+            "draw_pieces": draw_pieces, "page_pieces": page_pieces, "section": section, "sched_pages": sched_pages, "personal": personal, "total_pages": total_pages}
+
+
+def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]] | None = None, images: dict[str, bytes] | None = None,
+          appearance: bytes | None = None, appearance_ai: bool = False, textures: dict[str, bytes] | None = None, customer: str | None = None,
+          page_url: str | None = None, now: datetime | None = None, model_materials: dict[str, dict[str, Any]] | None = None,
+          canvas: Canvas | None = None, pages: tuple[int, int] | None = None, one_page: bool = False) -> tuple[bytes, dict[str, Any]]:
+    """(the PDF: A4 landscape, one assembly page plus component pages when the piece needs them; the layout report).
+    `canvas`: draw this piece's pages onto it (a room's report, every piece in one PDF) and return no bytes: the
+    caller saves it. `pages`: (this piece's first page number, the document's page count) so a room's report is
+    numbered as one document; the layout report's "pages" stays this piece's own count. `one_page`: the assembly
+    page alone (a room's report has one page a model): its part sizes stay on the drawing, no component or
+    personalisation pages.
+    `model_materials`: the source model's own record per part (its category, finish and colour), used where the
+    customer chose nothing."""
+    T = L[lang]
+    rtl = lang == "ar"
+    images = images or {}
+    textures = textures or {}
+    P = plan_order(task, lang, images=images, model_materials=model_materials, one_page=one_page)
+    spec, design, meta, wo, quantity = P["spec"], P["design"], P["meta"], P["wo"], P["quantity"]
+    schedule, mats, mat_of, complexity = P["schedule"], P["mats"], P["mat_of"], P["complexity"]
+    specs = P["spec_text"]
+    shown_views = views or []
+    note = (task.get("description") or "").strip()
+    shots, page_pieces, draw_pieces, personal, cut = P["shots"], P["page_pieces"], P["draw_pieces"], P["personal"], P["cut"]
+    total_pages, section, sched_pages = P["total_pages"], P["section"], P["sched_pages"]
     made_refs = {r.get("ref") for r in (page_pieces or cut)}
 
     # No component table. The drawings take that space; the sidebar holds the appearance, materials,
     # shop notes and the link to the full specification (every component size stays in `schedule`).
     R = regions(complexity, len(shown_views))
     out = io.BytesIO()
-    c = Canvas(out, pagesize=(PW, PH), pageCompression=1)
-    c.setTitle(f"{T['title']}: {task.get('title') or ''}")
-    c.setAuthor("Sha2ty")
+    c = canvas or Canvas(out, pagesize=(PW, PH), pageCompression=1)
+    if canvas is None:
+        c.setTitle(f"{T['title']}: {task.get('title') or ''}")
+        c.setAuthor("Sha2ty")
     sh = Sheet(c, rtl)
-    report: dict[str, Any] = {"regions": R, "views": [], "pages": total_pages, "piece_count": len(shots) or len(page_pieces)}
+    report: dict[str, Any] = {"regions": R, "views": [], "pages": total_pages, "piece_count": len(shots) or len(page_pieces),
+                              "family": P["family"], "readiness": section["ready"] if section else None, "schedule_pages": sched_pages}
 
     # ---- header: each fact in its own place. Overall sizes sit in their own box, clear of the title.
     hx, hy, hw, hh = R["header"]
@@ -1814,7 +1996,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     half = (stack_w - text_x) * 0.48
     sh.text(hr, text_x, hy + hh - 26, f"{T['ref']} {ref}", 7.2, color=MUTED, width=half)
     sh.text(hr, text_x + half + 8, hy + hh - 26, f"{T['date']} {_date(task.get('created_at'))}", 7.2, color=MUTED, width=half)
-    title = task.get("title") or design.get("title") or ""
+    title = readable_title(task.get("title") or design.get("title") or "")
     qty_text = f"{T['qty']}: {quantity} {T['pcs']}"
     qw = pdfmetrics.stringWidth(shaped(qty_text), "Sans-Bold", 9) + 12
     name_w = max(40.0, stack_w - text_x - qw - 8)
@@ -1841,11 +2023,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
         facts.append(f"{T['budget']}: {_money(task.get('budget_max'), lang)}")
     if facts:
         sh.text(hr, text_x, hy + 6, "  ·  ".join(facts), 7, color=MUTED, width=stack_w - text_x)
-    requested = centimetres(design.get("dimensions") or {})
-    measured = {k: float(v) for k, v in (meta.get("overall") or {}).items() if k in ("width", "height", "depth") and v}
-    # A capture that scaled the model up to centimetres stored as metres: every axis is about 100× the real piece.
-    if requested and measured and all(k in measured and requested[k] > 0 and 50 < measured[k] / requested[k] < 150 for k in requested):
-        measured = {k: measured[k] / 100 for k in measured}
+    requested, measured = P["requested"], P["measured"]
     sizes = requested or measured
     sh.text(panel, 8, panel[1] + panel[3] - 12, T["overall"], 7.4, bold=True, color=NAVY, width=dim_w - 14)
     y_dim = panel[1] + panel[3] - 24
@@ -1915,7 +2093,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     # The photo stays small. Materials, shop notes and the link share the rest of the sidebar.
     note_w = aw - 8
     note_lines = wrap(note, "Sans", NOTE_PT, note_w, 1000) if note else []
-    spec_wrapped = [wrap(line, "Sans", SPEC_PT, note_w, 2) for line in specs]
+    spec_wrapped = [] if section else [wrap(line, "Sans", SPEC_PT, note_w, 2) for line in specs]
     spec_h = (12 + SPEC_LH * sum(len(x) for x in spec_wrapped)) if specs else 0
     none_lines = [] if note else wrap(f"{T['requirements']}: {T['none']}", "Sans", NOTE_PT, note_w, 2)
     note_h = (12 + NOTE_LH * min(len(note_lines), 5)) if note else (4 + NOTE_LH * len(none_lines))
@@ -1990,7 +2168,7 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     yy = floor
     report["notes_cut"] = False
     shown_specs = 0
-    if specs and yy - 12 > bottom:
+    if spec_wrapped and yy - 12 > bottom:
         sh.text(aside, 0, yy, T["specs"], 8.2, bold=True)
         yy -= 3
         for lines_ in spec_wrapped:
@@ -2033,23 +2211,346 @@ def build(task: dict[str, Any], lang: Lang = "ar", *, views: list[dict[str, Any]
     # ---- footer
     fx, fy_, fw, _ = R["footer"]
     foot = R["footer"]
-    sh.text(foot, 0, fy_ + 2, T["assembly_foot"] if (page_pieces or shots) else T["footer"], 6.8, color=MUTED, width=fw * 0.72)
+    foot_text = (T["assembly_foot"] if P["family"] == "storage" else T["assembly_foot_family"]) if (page_pieces or shots or section) else T["footer"]
+    sh.text(foot, 0, fy_ + 2, foot_text, 6.8, color=MUTED, width=fw * 0.72)
     c.setFont("Sans", 6.8)
     c.setFillColor(MUTED)
-    page = f"1 / {total_pages}"
+    first, grand = pages or (1, total_pages)
+    page = f"{first} / {grand}"
     gen = f"{T['generated']} {(now or datetime.now(timezone.utc)).strftime('%d/%m/%Y %H:%M')} · {page}"
     (c.drawString if rtl else c.drawRightString)(fx if rtl else fx + fw, fy_ + 2, shaped(gen))
     sh.log.append(gen)
     c.showPage()
+    if section:
+        draw_schedule_pages(c, sh, section, schedule, quantity, mats, mat_of, lang, T, title, ref, first + 1, grand, report)
     if shots:
-        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages, rtl, textures, report)
+        draw_context_pages(c, sh, shots, images, schedule, lang, T, mat_of, mats, title, ref, grand, rtl, textures, report, first=first + sched_pages)
     elif page_pieces:
-        draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, str(task.get("title") or ""), ref, total_pages)
+        draw_piece_pages(c, sh, page_pieces, lang, T, mat_of, mats, title, ref, grand, first=first + sched_pages)
     if personal:
-        draw_personalisation_page(c, sh, personal, lang, str(task.get("title") or ""), ref, total_pages, total_pages)
-    c.save()
+        draw_personalisation_page(c, sh, personal, lang, title, ref, first + total_pages - 1, grand)
+    if canvas is None:
+        c.save()
     report["materials"] = mats
     report["schedule"] = schedule
     report["mat_of"] = mat_of
     report["texts"] = sh.log + [p.text for v in report["views"] for p in v["placed"]]
     return out.getvalue(), report
+
+
+# ---------------------------------------------------------------- the schedule and specification pages
+
+
+SCHED_ROW_H = 13.0  # one schedule row, pt
+SCHED_PT = 7.6
+FLOW_PT, FLOW_LH = 7.6, 9.6  # the details under the table: specs, materials, readiness, the customer's words
+SCHED_COLS = (("c_id", 0.05), ("c_part", 0.24), ("c_per", 0.07), ("c_total", 0.07), ("c_dims", 0.33), ("c_mat", 0.24))
+_SCHED_TOP = PH - MARGIN - 30 - 16  # under the page head and the family line
+_SCHED_BOTTOM = MARGIN + 16
+
+
+def _refs(refs: list[str], most: int = 8) -> str:
+    refs = [r for r in refs if r]
+    return ", ".join(refs[:most]) + (f" (+{len(refs) - most})" if len(refs) > most else "")
+
+
+def readiness(spec: dict[str, Any], wo: dict[str, Any], meta: dict[str, Any], schedule: list[dict[str, Any]], mats: list[dict[str, Any]],
+              mat_of: dict[str, str], specs: list[dict[str, Any]], requested: dict[str, float], measured: dict[str, float], T: dict[str, str]) -> dict[str, Any]:
+    """The report's manufacturing readiness, deterministic from what was measured and specified (no model call).
+    Blocking: an unknown scale, requested and drawn sizes that differ, a component without its drawing or without
+    any material. Listed, not blocking: estimated sizes, model-derived materials, details to be confirmed. Never
+    "verified" on geometry alone: only when the request says its details were verified (`manufacturing_verified`)."""
+    v = wo.get("validation") or {}
+    lines: list[str] = []
+    blocking = False
+    if not v.get("scale_known", meta.get("scale_known", True)):
+        lines.append(T["is_scale"])
+        blocking = True
+    off = [f"{T[k]} {num(requested[k])} / {num(measured[k])} {T['cm']}" for k in ("width", "depth", "height")
+           if requested.get(k) and measured.get(k) and abs(requested[k] - measured[k]) > max(1.0, 0.01 * requested[k])]
+    if off:
+        lines.append(T["is_size"].format(what=", ".join(off)))
+        blocking = True
+    if v.get("undrawn"):
+        lines.append(T["is_undrawn"].format(refs=_refs(v["undrawn"])))
+        blocking = True
+    made = manufacturing_rows(schedule)
+    no_mat = [r["ref"] for r in made if r.get("ref") not in mat_of]
+    if no_mat:
+        lines.append(T["is_mat_missing"].format(refs=_refs(no_mat)))
+        blocking = True
+    estimated_mats = {m["ref"] for m in mats if m.get("source") == "model"}
+    est = [r["ref"] for r in made if mat_of.get(r.get("ref") or "") in estimated_mats]
+    if est:
+        lines.append(T["is_mat_est"].format(refs=_refs(est)))
+    rough = v.get("estimated") or [r["ref"] for r in schedule if r.get("verify") or r.get("envelope")]
+    if rough:
+        lines.append(T["is_estimated"].format(refs=_refs(rough)))
+    if v.get("unmarked"):
+        lines.append(T["is_unmarked"].format(refs=_refs(v["unmarked"])))
+    open_ = [T[f"sp_{s_['key']}"] for s_ in specs if s_.get("key") in FAMILY_SPEC_KEYS and s_.get("value") is None and not s_.get("size")]
+    open_ += [T[f"sp_{s_['key']}"] for s_ in specs if s_.get("key") in ("runners", "hinge_count", "edge_banding") and s_.get("value") is None]
+    if open_:
+        lines.append(T["is_specs"].format(what=", ".join(open_)))
+    lines.append(T["is_hidden"])
+    status = "verified" if spec.get("manufacturing_verified") is True and not blocking else "confirm" if blocking else "ready"
+    return {"status": status, "lines": lines, "blocking": blocking}
+
+
+def _flow_lines(sections: list[tuple[str, list[tuple[str, Any]]]], width: float) -> list[tuple[str, float, bool, Any, float]]:
+    """(text, size, bold, colour, indent) lines of every section, wrapped to a column's width (nothing cut)."""
+    out: list[tuple[str, float, bool, Any, float]] = []
+    for title, items in sections:
+        if not items:
+            continue
+        out.append((title, 8.4, True, NAVY, 0.0))
+        for text, colour in items:
+            for n, line in enumerate(wrap(text, "Sans", FLOW_PT, width - (6 if text.startswith("  ") else 0), 1000)):
+                out.append((line, FLOW_PT, False, colour, 8.0 if n or text.startswith("  ") else 0.0))
+        out.append(("", FLOW_PT, False, NAVY, 0.0))
+    return out
+
+
+def _flow(lines: list[Any], first_h: float, page_h: float, cols: int = 3) -> list[list[list[Any]]]:
+    """Lines into newspaper columns: the first page's columns are `first_h` tall (under the table), the next ones
+    full height. A section title never ends a column."""
+    pages: list[list[list[Any]]] = []
+    i, h = 0, first_h
+    while i < len(lines):
+        page_h_now = h
+        page: list[list[Any]] = []
+        # the columns of a page that holds the rest are balanced, not one long column beside empty ones
+        fits = int(h // FLOW_LH)
+        per = min(fits, max(math.ceil((len(lines) - i) / cols) + 2, 6)) if (len(lines) - i) <= fits * cols else fits
+        for _ in range(cols):
+            col: list[Any] = []
+            used = 0.0
+            while i < len(lines) and used + FLOW_LH <= h and len(col) < per:
+                col.append(lines[i])
+                used += FLOW_LH
+                i += 1
+            if col and col[-1][2] and i < len(lines):  # a title alone at the bottom moves on
+                col.pop()
+                i -= 1
+            page.append(col)
+        pages.append(page)
+        h = page_h
+        if not any(page) and page_h_now >= page_h and i < len(lines):  # a line taller than a page: never loop forever
+            i += 1
+    return pages or [[[], [], []]]
+
+
+def schedule_plan(rows: list[dict[str, Any]], flow_lines: list[Any]) -> list[dict[str, Any]]:
+    """The schedule section's pages: the table (as many rows as fit), then the details flowing under it and onto
+    further pages. Planned before drawing, so the document's page count is known first."""
+    full = int((_SCHED_TOP - 14 - _SCHED_BOTTOM) // SCHED_ROW_H)
+    plan: list[dict[str, Any]] = []
+    i = 0
+    while True:
+        rest = len(rows) - i
+        take = min(rest, full)
+        below = _SCHED_TOP - 14 - take * SCHED_ROW_H - 18 - _SCHED_BOTTOM
+        plan.append({"rows": (i, i + take), "flow_h": below if i + take >= len(rows) else 0.0})
+        i += take
+        if i >= len(rows):
+            break
+    flows = _flow(flow_lines, max(0.0, plan[-1]["flow_h"]), _SCHED_TOP - _SCHED_BOTTOM)
+    if flows and not any(flows[0]) and len(flows) > 1:  # no room under the table: start on a page of its own
+        flows = flows[1:]
+        plan[-1]["flow"] = []
+        for f in flows:
+            plan.append({"rows": (0, 0), "flow_h": _SCHED_TOP - _SCHED_BOTTOM, "flow": f})
+    else:
+        plan[-1]["flow"] = flows[0]
+        for f in flows[1:]:
+            plan.append({"rows": (0, 0), "flow_h": _SCHED_TOP - _SCHED_BOTTOM, "flow": f})
+    return plan
+
+
+def schedule_section(task: dict[str, Any], wo: dict[str, Any], meta: dict[str, Any], schedule: list[dict[str, Any]], mats: list[dict[str, Any]],
+                     mat_of: dict[str, str], specs: list[dict[str, Any]], spec_text: list[str], requested: dict[str, float], measured: dict[str, float],
+                     family: str, lang: Lang) -> dict[str, Any]:
+    """Everything the schedule pages print, and their plan. Every row with its own material (or "to be confirmed"),
+    materials by where they come from, the readiness and the customer's words in full."""
+    T = L[lang]
+    spec = task.get("spec") or {}
+    ready = readiness(spec, wo, meta, schedule, mats, mat_of, specs, requested, measured, T)
+    by_source: dict[str, list[tuple[str, Any]]] = {"chosen": [], "model": [], "missing": []}
+    for m in mats:
+        src = "chosen" if m.get("source") == "chosen" else "model" if m.get("source") == "model" else "missing"
+        facts = " · ".join(f"{k}: {v}" for k, v in m.get("facts") or [] if v)
+        note = f" ({T['m_appearance']})" if src != "chosen" and m.get("texture") else ""
+        by_source[src].append((f"{m['ref']} {m['name']} — {_refs(m['refs'], 12)}", NAVY))
+        if facts or note:
+            by_source[src].append((f"  {facts}{note}", MUTED))
+    no_mat = [r["ref"] for r in manufacturing_rows(schedule) if r.get("ref") not in mat_of]
+    if no_mat:
+        by_source["missing"].append((f"{_refs(no_mat, 20)} — {T['mat_none']}", AMBER))
+    status = T[{"ready": "st_ready", "confirm": "st_confirm", "verified": "st_verified"}[ready["status"]]]
+    note = (task.get("description") or "").strip()
+    width = (PW - 2 * MARGIN - 2 * 14) / 3
+    sections = [
+        (T["specs"], [(line, NAVY) for line in spec_text]),
+        (f"{T['materials']} — {T['src_chosen']}", by_source["chosen"]),
+        (f"{T['materials']} — {T['src_model']}", by_source["model"]),
+        (f"{T['materials']} — {T['src_missing']}", by_source["missing"]),
+        (f"{T['ready_title']}: {status}", [(line, MUTED if line == T["is_hidden"] else NAVY) for line in ready["lines"]]),
+        (T["requirements"], [(note or T["none"], NAVY if note else MUTED)]),
+    ]
+    lines = _flow_lines(sections, width)
+    return {"ready": ready, "status": status, "lines": lines, "width": width, "plan": schedule_plan(schedule, lines), "family": family}
+
+
+def draw_schedule_pages(c: Canvas, sh: Sheet, section: dict[str, Any], schedule: list[dict[str, Any]], quantity: int, mats: list[dict[str, Any]], mat_of: dict[str, str],
+                        lang: Lang, T: dict[str, str], title: str, ref: str, first_page: int, total: int, report: dict[str, Any]) -> None:
+    """The component schedule (ID, component, quantity per item and in total, labelled sizes, material), then the
+    construction details, the materials by source, the readiness and the customer's requirements, on as many pages
+    as they need: never cut, never shrunk below reading size."""
+    names = {m["ref"]: m for m in mats}
+    full = (MARGIN, MARGIN, PW - 2 * MARGIN, PH - 2 * MARGIN)
+    W = full[2]
+    for n, page in enumerate(section["plan"]):
+        page_no = first_page + n
+        hy = PH - MARGIN - 22
+        c.setFillColor(AMBER)
+        c.rect(MARGIN, PH - MARGIN - 1.4, W, 1.4, stroke=0, fill=1)
+        head = (MARGIN, hy, W, 20)
+        sh.text(head, 0, hy + 4, T["sched_title"] if n == 0 else T["sched_cont"], 12, bold=True, color=NAVY, width=W * 0.5)
+        sh.text(head, W * 0.52, hy + 5, f"{ref} · {title}", 8, color=MUTED, width=W * 0.36)
+        gen = f"{page_no} / {total}"
+        sh.text(head, W - pdfmetrics.stringWidth(gen, "Sans-Bold", 9), hy + 4, gen, 9, bold=True, color=NAVY)
+        fam = f"{T['family']}: {T['fam_' + section['family']]}  ·  {T['qty']}: {quantity} {T['pcs']}  ·  {T['ready_title']}: {section['status']}"
+        sh.text(full, 0, _SCHED_TOP + 4, fam, 8.2, bold=True, color=AMBER if section["ready"]["blocking"] else TEAL, width=W)
+        y = _SCHED_TOP - 10
+        start, end = page["rows"]
+        if end > start:
+            x = 0.0
+            for key, frac in SCHED_COLS:
+                sh.text(full, x, y, T[key], 7.4, bold=True, color=MUTED, width=frac * W - 6)
+                x += frac * W
+            for row in schedule[start:end]:
+                y -= SCHED_ROW_H
+                c.setStrokeColor(LINE)
+                c.setLineWidth(0.5)
+                c.line(MARGIN, y + SCHED_ROW_H - 3, MARGIN + W, y + SCHED_ROW_H - 3)
+                per = int(row.get("quantity") or 1)
+                mref = mat_of.get(row.get("ref") or "")
+                mat = f"{mref} {names[mref]['name']}" if mref in names else ("—" if row.get("kind") == "hardware" else T["tbc"])
+                values = (str(row.get("ref") or ""), shop_name(row, lang, section["family"]), str(per), str(per * quantity), size_text(row, T, (names.get(mref or "") or {}).get("thickness_mm")), mat)
+                x = 0.0
+                for (key, frac), text in zip(SCHED_COLS, values):
+                    colour = AMBER if text == T["tbc"] else GOLD_REF if key == "c_id" else NAVY
+                    sh.text(full, x, y, text, SCHED_PT, bold=key in ("c_id", "c_part"), color=colour, width=frac * W - 6)
+                    x += frac * W
+            report.setdefault("schedule_rows_drawn", []).extend(r.get("ref") for r in schedule[start:end])
+            y -= 18
+        else:
+            y = _SCHED_TOP - 4
+        col_w = section["width"]
+        for k, col in enumerate(page.get("flow") or []):
+            cx = k * (col_w + 14)
+            yy = y
+            for text, size, bold, colour, indent in col:
+                if text:
+                    sh.text(full, cx + indent, yy, text, size, bold=bold, color=colour, width=col_w - indent)
+                yy -= FLOW_LH
+        report.setdefault("flow_drawn", []).extend(t for col in page.get("flow") or [] for t, *_ in col if t)
+        c.showPage()
+
+
+ROOM_T: dict[str, dict[str, str]] = {
+    "en": {"title": "Room Work Order", "pieces": "Pieces to make", "piece": "Piece", "qty": "Qty", "size": "W × D × H (cm)", "more": "and {n} more"},
+    "ar": {"title": "طلب تنفيذ غرفة", "pieces": "القطع المطلوب تنفيذها", "piece": "القطعة", "qty": "الكمية", "size": "ع × ع × ا (سم)", "more": "و{n} أخرى"},
+}
+
+
+def trimmed(image: bytes, pad: float = 0.02) -> bytes:
+    """The picture cropped to what is in it: the border of the background colour (a corner's) taken off, a small
+    margin kept. Unchanged when it is all background or cannot be read."""
+    try:
+        from PIL import ImageChops
+        im = Image.open(io.BytesIO(image)).convert("RGB")
+        bg = Image.new("RGB", im.size, im.getpixel((0, 0)))
+        box = ImageChops.difference(im, bg).convert("L").point(lambda v: 255 if v > 18 else 0).getbbox()
+        if not box:
+            return image
+        w, h = im.size
+        px, py = int(w * pad), int(h * pad)
+        box = (max(0, box[0] - px), max(0, box[1] - py), min(w, box[2] + px), min(h, box[3] + py))
+        if (box[2] - box[0]) * (box[3] - box[1]) >= 0.97 * w * h:
+            return image
+        out = io.BytesIO()
+        im.crop(box).save(out, "PNG")
+        return out.getvalue()
+    except Exception:  # noqa: BLE001 - a picture that cannot be read is drawn as it came
+        return image
+
+
+def draw_room_page(c: Canvas, task: dict[str, Any], lang: Lang, picture: bytes | None, rows: list[dict[str, Any]], page_no: int, total: int,
+                   customer: str | None = None) -> list[str]:
+    """A room request's first page: the whole room, tightly framed and large; the request's reference, customer,
+    delivery date and the room's TOTAL budget (once: never repeated as a piece's own); every piece to make by its
+    readable name, with its quantity, overall size, the pages of its work order and its readiness. Returns what the
+    page says (for checks)."""
+    T, R = L[lang], ROOM_T[lang]
+    sh = Sheet(c, lang == "ar")
+    full = (MARGIN, MARGIN, PW - 2 * MARGIN, PH - 2 * MARGIN)
+    W = full[2]
+    top = PH - MARGIN
+    c.setFillColor(AMBER)
+    c.rect(MARGIN, top - 1.6, W, 1.6, stroke=0, fill=1)
+    logo(c, sh.xbox(full, 0, 80), top - 32, size=18)
+    sh.text(full, 92, top - 18, R["title"], 13, bold=True, color=NAVY, width=360)
+    sh.text(full, 92, top - 32, f"{T['room_ref']} #{str(task.get('id', ''))[:8].upper()}   ·   {T['date']} {_date(task.get('created_at'))}", 7.4, color=MUTED, width=360)
+    sh.text(full, 0, top - 54, readable_title(str(task.get("title") or "")), 15, bold=True, color=NAVY, width=W)
+    facts = [f"{T['customer']}: {customer}"] if customer else []
+    facts += [f"{T['location']}: {task['location']}"] if task.get("location") else []
+    facts += [f"{T['deadline']}: {_date(task.get('deadline'))}"] if task.get("deadline") else []
+    if task.get("budget_max"):
+        low = task.get("budget_min")
+        money = f"{_money(low, lang)} – {_money(task['budget_max'], lang)}" if low and low != task["budget_max"] else _money(task["budget_max"], lang)
+        facts.append(f"{T['total_budget']}: {money}")
+    if facts:
+        sh.text(full, 0, top - 68, "  ·  ".join(facts), 8.4, color=NAVY, width=W)
+
+    body_top, body_bottom = top - 80, MARGIN + 18
+    table_w = 352.0
+    pic_w = W - table_w - 12
+    pic = (sh.xbox(full, 0, pic_w), body_bottom, pic_w, body_top - body_bottom)
+    c.setStrokeColor(LINE)
+    c.setLineWidth(0.7)
+    c.roundRect(*pic, 4, stroke=1, fill=0)
+    if picture:
+        c.drawImage(ImageReader(io.BytesIO(trimmed(picture))), pic[0] + 3, pic[1] + 3, pic[2] - 6, pic[3] - 6, preserveAspectRatio=True, anchor="c", mask="auto")
+
+    table = (sh.xbox(full, W - table_w, table_w), body_bottom, table_w, body_top - body_bottom)
+    y = body_top - 14
+    sh.text(table, 0, y, R["pieces"], 10, bold=True, color=NAVY, width=table_w)
+    y -= 18
+    cols = ((0, 16, "#"), (16, 122, R["piece"]), (140, 24, R["qty"]), (166, 78, R["size"]), (246, 34, T["pages_col"]), (282, 70, T["status_col"]))
+    for x, width, head in cols:
+        sh.text(table, x, y, head, 6.8, bold=True, color=MUTED, width=width - 2)
+    room_rows = int((y - body_bottom - 16) // 26)
+    shown = rows if len(rows) <= room_rows else rows[: room_rows - 1]
+    for i, row in enumerate(shown, 1):
+        y -= 26
+        c.setStrokeColor(LINE)
+        c.line(table[0], y + 20, table[0] + table_w, y + 20)
+        size = row.get("size") or {}
+        dims = " × ".join(num(size[k] * 100) for k in ("width", "depth", "height") if size.get(k)) or "—"
+        first, last = row.get("pages") or (None, None)
+        pages = (f"{first}–{last}" if last and last != first else str(first)) if first else "—"
+        status = row.get("status") or ""
+        name_lines = wrap(readable_title(str(row.get("title") or "")), "Sans-Bold", 8, 120, 2) or [""]
+        for k, line in enumerate(name_lines):
+            sh.text(table, 16, y + 8 - k * 9.5, line, 8, bold=True, color=NAVY, width=120)
+        for (x, width, _), text in zip((cols[0], cols[2], cols[3], cols[4]), (str(i), str(row.get("qty") or 1), dims, pages)):
+            sh.text(table, x, y + 8, text, 8, bold=x == 0, color=NAVY, width=width - 2)
+        for k, line in enumerate(wrap(status, "Sans", 6.6, 70, 3)):
+            sh.text(table, 282, y + 8 - k * 7.6, line, 6.6, color=TEAL if row.get("ready") else AMBER, width=70)
+    if len(shown) < len(rows):
+        sh.text(table, 16, y - 15, R["more"].format(n=len(rows) - len(shown)), 7.4, color=MUTED, width=table_w - 16)
+    label = f"{page_no} / {total}"
+    sh.text(full, 0, MARGIN + 2, label, 8, bold=True, color=NAVY)
+    c.showPage()
+    return sh.log

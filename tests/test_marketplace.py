@@ -124,7 +124,7 @@ def test_vendor_profile_is_public_without_private_details(env):
     fake.tables["vendor_reviews"] += [{"id": "r1", "task_id": task["id"], "vendor_id": VENDOR, "rating": 5, "comment": "Great", "created_at": "2026-11-01"},
                                       {"id": "r2", "task_id": "t2", "vendor_id": VENDOR, "rating": 4, "comment": "", "created_at": "2026-10-01"}]
     profile = client.get(f"/api/vendors/{VENDOR}/profile").json()
-    assert profile["vendor"] == {"id": VENDOR, "name": "Oslo Studio", "location": "Cairo", "logo_url": None, "created_at": "2026-01-01",
+    assert profile["vendor"] == {"id": VENDOR, "name": "Oslo Studio", "location": "Cairo", "logo_url": None, "banner_url": None, "created_at": "2026-01-01",
                                  "service_areas": [], "bio": "", "portfolio": []}
     assert "email" not in str(profile) and "Private Owner" not in str(profile)
     assert profile["stats"] == {"completed_projects": 1, "active_projects": 0, "bids": 1, "rating": 4.5, "reviews": 2}

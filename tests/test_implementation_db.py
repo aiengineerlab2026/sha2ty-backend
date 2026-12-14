@@ -21,7 +21,7 @@ from psycopg import errors  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres:test@localhost:54329/postgres")
-MIGRATIONS = ["tasks.sql", "marketplace.sql", "bid_terms.sql", "implementation.sql"]
+MIGRATIONS = ["tasks.sql", "marketplace.sql", "bid_terms.sql", "implementation.sql", "vendor_branding_payments.sql"]
 
 
 def _connect(dbname: str | None = None):
@@ -184,6 +184,11 @@ def test_payment_details_are_private_to_the_vendor(db):
         method(db, vendor, kind="bank_transfer", instapay_ipa=None, bank_name="CIB")
     with pytest.raises(errors.CheckViolation):
         method(db, vendor, instapay_ipa=None, instapay_mobile="12345")
+    # Vodafone Cash: a Vodafone (010) wallet number and nothing else.
+    method(db, vendor, kind="vodafone_cash", instapay_ipa=None, instapay_mobile="01012345678")
+    for bad in ({"instapay_mobile": "01112345678"}, {"instapay_mobile": "01012345678", "instapay_ipa": "x@instapay"}):
+        with pytest.raises(errors.CheckViolation):
+            method(db, vendor, kind="vodafone_cash", **{"instapay_ipa": None, **bad})
 
 
 # ---- acceptance ---------------------------------------------------------------------------------------------------
