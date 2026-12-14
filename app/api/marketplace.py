@@ -118,6 +118,14 @@ class WorkPicture(BaseModel):
     mark: tuple[float, float] | None = None
 
 
+class WorkViewPart(BaseModel):
+    """Where one visible instance of a component is on an elevation (px box) and its size across and up (cm)."""
+
+    ref: str = Field(max_length=20)
+    box: tuple[float, float, float, float]
+    size: tuple[float, float]
+
+
 class WorkView(BaseModel):
     key: Literal["closed", "open", "interior", "main", "front", "side", "top"]
     url: str = Field(max_length=1000)
@@ -129,6 +137,8 @@ class WorkView(BaseModel):
     dims: list[WorkDim] = Field(default_factory=list, max_length=200)
     # where hardware shows (px boxes): no label may cover a handle or a lock
     blocks: list[tuple[float, float, float, float]] = Field(default_factory=list, max_length=200)
+    # a room capture: each component's place on this elevation, for its enlarged drawing beside the views
+    parts: list[WorkViewPart] = Field(default_factory=list, max_length=100)
 
 
 class WorkRow(BaseModel):

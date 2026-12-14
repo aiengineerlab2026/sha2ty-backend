@@ -1,6 +1,6 @@
 """A room's piece pages (work_order.build one_page; room_pdf prints them on A3): every size large, named and set
 clear of the drawing, its extension lines starting on the feature it measures; every component number tied to its
-part by a leader line; a readable component table that says which sizes are estimates; nothing overlapping or cut —
+part by a leader line; each component enlarged on a card that says which sizes are estimates; nothing overlapping or cut —
 for a sofa, a chair, a table, a bed and a wardrobe, in English and Arabic."""
 
 from __future__ import annotations
@@ -44,11 +44,14 @@ def test_every_size_is_large_named_and_clear_of_the_drawing(family, lang):
     r = page(family, lang)
     placed = [p for v in r["views"] for p in v["placed"]]
     assert placed and r["pages"] == 1
-    assert all(p.size * wo.A3_SCALE >= 12 for p in placed), "12 pt or more on the printed A3 page"
+    assert all(p.size * wo.A3_SCALE >= 16 for p in placed), "16 pt or more on the printed A3 page"
     assert not any(v["on_drawing"] for v in r["views"]), "sizes outside the drawing (a clear opening inside its own compartment)"
-    assert all(": " in p.text for p in placed), "each size says what it is"
+    overall = lambda p: str(p.dim.get("id") or "").startswith("overall")  # noqa: E731
+    assert all(": " in p.text for p in placed if not overall(p)), "each part's size says what it is"
+    # an overall size longer named than drawn (a narrow chair's width) may shorten its name: the header names it in full
+    assert sum(": " not in p.text or p.text.split(":")[0] in ("Width", "Depth", "العرض", "العمق") for p in placed) <= 1
     if lang == "en":
-        assert NAMED[family] <= {p.text.split(":")[0] for p in placed}
+        assert NAMED[family] - {"Overall width", "Overall depth"} <= {p.text.split(":")[0] for p in placed}
         assert not any(re.match(r"^[LWHD] \d", p.text) for p in placed), "never a bare L 26.1 cm"
     elif family == "sofa":
         assert {"ارتفاع المقعد", "ارتفاع مسند الذراع", "ارتفاع الظهر", "ارتفاع الرجل"} <= {p.text.split(":")[0] for p in placed}
@@ -102,25 +105,41 @@ def test_every_component_is_numbered_on_its_part_with_a_leader(family):
 
 
 @pytest.mark.parametrize("family", FAMILIES)
-def test_the_component_table_is_readable_and_says_what_is_an_estimate(family):
+def test_components_are_cards_with_their_picture_sizes_and_estimates_never_a_table(family):
     r = page(family)
-    assert wo.TABLE_PT * wo.A3_SCALE >= 10
-    assert sorted(r["table_rows"]) == sorted(row["ref"] for row in r["schedule"]), "every component in the table"
-    for row in r["table"]:
-        if row["est"]:
-            assert any(t == wo.L["en"]["t_est"] for t in r["texts"])
-            assert any(t.startswith("≈") for t in r["texts"]), "an estimate's sizes are marked, never shown as cutting sizes"
+    assert not hasattr(wo, "draw_table") and "table_rows" not in r, "no table anywhere on a room page"
+    assert wo.CARD_DIM_PT * wo.A3_SCALE >= 16 and wo.ROOM_DIM_PT * wo.A3_SCALE >= 16, "16 pt or more on the printed A3 page"
+    drawn = [ref for card in r["cards"] for ref in card["refs"]] + r["more_refs"]
+    assert sorted(drawn) == sorted(row["ref"] for row in wo.manufacturing_rows(r["schedule"])), "every component on a card (or named under them)"
+    for card in r["cards"]:
+        if "part" in card:  # its width and height drawn on it
+            assert card["across"] in r["texts"] and card["up"] in r["texts"]
+            assert card["across"].startswith("≈") == card["est"], "an estimate's sizes are marked, never shown as cutting sizes"
     if family == "sofa":
-        frame = next(row for row in r["table"] if row["name"] == "Base frame")
-        assert frame["est"] and (frame["w"], frame["d"], frame["h"]) == (200, 90, 18)
-        leg = next(row for row in r["table"] if row["name"] == "Leg")
-        assert (leg["qty"], leg["w"], leg["d"], leg["h"], leg["t"]) == (4, 5, 5, 12, None)
+        leg = next(card for card in r["cards"] if card["refs"] == [row["ref"] for row in r["schedule"] if row["name"] == "Leg"])
+        assert leg["qty"] == 4 and not leg["est"], "four identical legs: one card, ×4"
+        frame = next(card for card in r["cards"] if "≈ W 200 × D 90 × H 18 cm" in card["texts"])
+        assert frame["est"]
 
 
-def test_genuinely_identical_components_are_one_table_row():
+def test_genuinely_identical_components_are_one_card():
     legs = dict(ROWS[4])
-    rows = wo.table_rows([legs, {**legs, "ref": "P9", "ids": ["legs_2"]}, dict(ROWS[0])], [], {}, "en", wo.L["en"], "sofa")
-    assert [(r["refs"], r["qty"]) for r in rows] == [(["P5", "P9"], 8), (["P1"], 1)]
+    groups = wo.component_groups([legs, {**legs, "ref": "P9", "ids": ["legs_2"]}, dict(ROWS[0])], [], {}, "en", wo.L["en"], "sofa")
+    assert sorted((g["refs"], g["qty"]) for g in groups) == [(["P1"], 1), (["P5", "P9"], 8)]
+
+
+@pytest.mark.parametrize("lang", ["en", "ar"])
+def test_the_classic_salon_is_seven_a3_pages(lang):
+    from tests.furniture_capture import salon_room
+    orders, room = salon_room()
+    log: list = []
+    pdf = room_pdf(orders, lang, None, None, room, log)
+    assert len(pages(pdf)) == 7, "the room page, then one page per placed piece (two armchairs)"
+    sizes = set(re.findall(rb"/MediaBox \[\s*0 0 ([\d.]+) ([\d.]+)\s*\]", pdf))
+    assert {(round(float(w)), round(float(h))) for w, h in sizes} == {(1191, 842)}, "A3 landscape"
+    for report in log[1:]:
+        assert report["cards"] and all(card["picture"] for card in report["cards"]), "each component enlarged from its elevation"
+        assert not [c for v in report["views"] for c in v["callouts"] if not c.tag], "no size dropped to a note"
 
 
 @pytest.mark.parametrize("lang", ["en", "ar"])

@@ -29,19 +29,32 @@ def _legs(w, d, side, h, inset=3):
             for i, (x, z) in enumerate([(inset, inset), (w - inset - side, inset), (inset, d - inset - side), (w - inset - side, d - inset - side)])]
 
 
+def _sofa(w, seats, d=90, arm=20):
+    inner = (w - 2 * arm) / seats
+    return [*_legs(w, d, 5, 12), _p("frame", "Base frame", "frame", (0, 12, 0, w, 30, d)),
+            *[_p(f"cushion_{i + 1}", "Seat cushion", "cushion", (arm + i * inner, 30, 18, arm + (i + 1) * inner, 45, d - 2), FABRIC) for i in range(seats)],
+            _p("arm_l", "Armrest", "armrest", (0, 30, 0, arm, 64, d), FABRIC), _p("arm_r", "Armrest", "armrest", (w - arm, 30, 0, w, 64, d), FABRIC),
+            _p("back", "Backrest", "backrest", (arm, 30, 0, w - arm, 85, 18), FABRIC)]
+
+
+def _table(w, d, h, leg, top):
+    return [*_legs(w, d, leg, h - top, 2), _p("apron_f", "Apron", "apron", (leg + 2, h - top - 10, 3, w - leg - 2, h - top, 5)),
+            _p("apron_b", "Apron", "apron", (leg + 2, h - top - 10, d - 5, w - leg - 2, h - top, d - 3)), _p("top", "Tabletop", "tabletop", (0, h - top, 0, w, h, d))]
+
+
 FAMILIES = {
-    "sofa": ("Three seater sofa", [*_legs(200, 90, 5, 12), _p("frame", "Base frame", "frame", (0, 12, 0, 200, 30, 90)),
-                                   _p("cushion_1", "Seat cushion", "cushion", (20, 30, 18, 100, 45, 88), FABRIC), _p("cushion_2", "Seat cushion", "cushion", (100, 30, 18, 180, 45, 88), FABRIC),
-                                   _p("arm_l", "Left armrest", "armrest", (0, 30, 0, 20, 64, 90), FABRIC), _p("arm_r", "Right armrest", "armrest", (180, 30, 0, 200, 64, 90), FABRIC),
-                                   _p("back", "Backrest", "backrest", (20, 30, 0, 180, 85, 18), FABRIC)]),
+    "sofa": ("Three seater sofa", _sofa(200, 2)),
     "chair": ("Dining chair", [*_legs(48, 50, 4, 45, 1), _p("seat", "Seat", "seat", (0, 45, 0, 48, 49, 50)),
                                _p("cushion", "Seat cushion", "cushion", (2, 49, 6, 46, 53, 48), FABRIC), _p("back", "Backrest", "backrest", (0, 49, 0, 48, 92, 4))]),
-    "table": ("Dining table", [*_legs(160, 90, 6, 72, 2), _p("apron_f", "Front apron", "apron", (8, 62, 3, 152, 72, 5)), _p("apron_b", "Back apron", "apron", (8, 62, 85, 152, 72, 87)),
-                               _p("top", "Tabletop", "tabletop", (0, 72, 0, 160, 75, 90))]),
+    "table": ("Dining table", _table(160, 90, 75, 6, 3)),
     "bed": ("Double bed", [*_legs(170, 210, 6, 15, 0), _p("rail_l", "Left side rail", "side_rail", (0, 15, 6, 5, 35, 204)), _p("rail_r", "Right side rail", "side_rail", (165, 15, 6, 170, 35, 204)),
                            _p("slats", "Slats", "slats", (5, 30, 6, 165, 32, 204)), _p("head", "Headboard", "headboard", (0, 0, 0, 170, 110, 6)),
                            _p("foot", "Footboard", "footboard", (0, 0, 204, 170, 45, 210))]),
 }
+# The Classic Salon room: six placed pieces (two identical armchairs), each with its family
+SALON = [("sofa", "01_classic_two_seater_sofa", _sofa(170, 2)), ("sofa", "03_classic_three_seater_sofa", _sofa(220, 3)),
+         ("chair", "02_classic_armchair", _sofa(90, 1, 85, 18)), ("chair", "02_classic_armchair", _sofa(90, 1, 85, 18)),
+         ("table", "04_classic_coffee_table", _table(120, 60, 45, 5, 4)), ("table", "05_classic_side_table", _table(50, 50, 55, 4, 3))]
 BOARD_ROLES = {"tabletop", "apron", "side_rail", "slats", "headboard", "footboard", "seat"}
 
 
@@ -93,6 +106,28 @@ def _view(key, parts):
     return out.getvalue(), px, (w, h)
 
 
+def _view_parts(key, rows, parts, px):
+    """Each component's nearest instance on an elevation, unless another part covers its centre (frontend viewParts)."""
+    d, r, u = _basis(DIRS[key])
+    across, up = (2 if abs(d[0]) > 0.5 else 0), (2 if abs(d[1]) > 0.5 else 1)
+    corners = lambda b: [(x, y, z) for x in (b[0], b[3]) for y in (b[1], b[4]) for z in (b[2], b[5])]  # noqa: E731
+    rect_of = lambda b: (lambda pts: (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)))([px(c) for c in corners(b)])  # noqa: E731
+    depth = lambda pt: sum(a * b for a, b in zip(pt, d))  # noqa: E731
+    out = []
+    for row in rows:
+        mine = [p for p in parts if p["id"] in row["ids"]]
+        p = max(mine, key=lambda q: depth(tuple((q["box"][i] + q["box"][i + 3]) / 2 for i in range(3))))
+        b = p["box"]
+        centre = tuple((b[i] + b[i + 3]) / 2 for i in range(3))
+        cx, cy = px(centre)
+        covered = any(o is not p and max(depth(c) for c in corners(o["box"])) > depth(centre) + 0.5
+                      and (lambda R: R[0] <= cx <= R[2] and R[1] <= cy <= R[3])(rect_of(o["box"])) for o in parts)
+        if covered:
+            continue
+        out.append({"ref": row["ref"], "box": list(rect_of(b)), "size": [b[across + 3] - b[across], b[up + 3] - b[up]]})
+    return out
+
+
 def _drawn(dim, edges, px, size):
     """The size projected as the capture draws it: along the edge on its chain's side, n away from the centre."""
     projected = [(px(a), px(b)) for a, b in edges]
@@ -136,9 +171,11 @@ def _rows(parts):
     return rows
 
 
-def capture(family: str, *, lang_title: str | None = None):
-    """(task, inputs) for build/room_pdf, as a room piece with its room-mode capture."""
-    title, parts = FAMILIES[family]
+def capture(family: str, *, lang_title: str | None = None, parts: list | None = None):
+    """(task, inputs) for build/room_pdf, as a room piece with its room-mode capture (`parts`: another piece of the
+    family, as the salon's)."""
+    title, own = FAMILIES[family]
+    parts = parts or own
     rows = _rows(parts)
     ref_of = {i: r["ref"] for r in rows for i in r["ids"]}
     by_role = lambda role: [p for p in parts if p["role"] == role]  # noqa: E731
@@ -148,7 +185,7 @@ def capture(family: str, *, lang_title: str | None = None):
     W, H, D = max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)
     images, views = {}, []
     for key in ("main", "front", "side", "top"):
-        if key == "top" and family == "chair":
+        if key == "top" and family == "chair" and len(parts) < 9:
             continue
         png, px, size = _view(key, parts)
         dims = []
@@ -198,14 +235,34 @@ def capture(family: str, *, lang_title: str | None = None):
         url = f"https://files/{family}/{key}.png"
         images[url] = png
         en, ar = TITLES[key]
-        views.append({"key": key, "width": size[0], "height": size[1], "camera": "perspective" if key == "main" else "ortho", "title": {"en": en, "ar": ar}, "dims": dims, "url": url})
+        views.append({"key": key, "width": size[0], "height": size[1], "camera": "perspective" if key == "main" else "ortho", "title": {"en": en, "ar": ar}, "dims": dims, "url": url,
+                      **({"parts": _view_parts(key, rows, parts, px)} if key != "main" else {})})
     materials = [{"part_id": p["id"], "material": {"kind": "fabric", "name": "Beige velvet"} if p["color"] == FABRIC else {"kind": "wood", "name": "Beech", "wood_type": "beech"},
                   "color": p["color"]} for p in parts]
     task, _ = load("chair")
     task = copy.deepcopy(task)
     task["title"] = lang_title or title
     task["description"] = "Solid joints, no visible screws. Deliver assembled."
-    task["spec"] = {"quantity": 1, "design": {"title": title, "dimensions": {"width": W / 100, "height": H / 100, "depth": D / 100}, "materials": materials,
+    task["spec"] = {"quantity": 1, "design": {"title": lang_title or title, "dimensions": {"width": W / 100, "height": H / 100, "depth": D / 100}, "materials": materials,
                     "views": {"version": 25, "overall": {"width": W, "height": H, "depth": D}, "scale_known": True,
                               "work_order": {"complexity": "medium", "family": family, "views": views, "schedule": rows, "specs": [], "components": []}}}}
     return task, {"views": views, "images": images, "appearance": images[views[0]["url"]], "appearance_ai": False, "textures": {}, "model_materials": {}}
+
+
+def salon_room():
+    """The Classic Salon as the room report receives it: its orders (one per distinct piece, `_count` its placed
+    copies) and its room page."""
+    seen: dict[str, list] = {}
+    for family, title, parts in SALON:
+        if title in seen:
+            seen[title][0]["_count"] += 1
+            continue
+        task, inputs = capture(family, lang_title=title, parts=parts)
+        task["_count"] = 1
+        task["title"] = title.split("_", 1)[1].replace("_", " ").capitalize()
+        seen[title] = [task, inputs]
+    orders = [tuple(o) for o in seen.values()]
+    room = {"task": {"id": "4f2a9c10-0000-0000-0000-000000000000", "title": "Classic Salon", "location": "New Cairo", "budget_min": 60000, "budget_max": 90000,
+                     "deadline": "2027-02-01"},
+            "picture": None, "rows": [{"title": t["title"], "qty": t["_count"], "size": t["spec"]["design"]["dimensions"]} for t, _ in orders]}
+    return orders, room
