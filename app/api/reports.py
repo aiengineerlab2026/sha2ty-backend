@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import io
+import json
 import re
 from urllib.parse import urlparse
 
@@ -17,9 +18,10 @@ from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from pydantic import BaseModel
+from reportlab.pdfgen.canvas import Canvas
 
 from app.api.admin import token_valid
-from app.api.marketplace import DesignViews, check_views
+from app.api.marketplace import DesignViews, check_views, spec_from_version
 from app.core.config import get_settings
 
 from app.services import report_photos, work_order
@@ -132,6 +134,22 @@ async def _report(task_id: UUID, request: Request, lang: Literal["ar", "en"], au
     """The one-page work order for whoever may see the request (customer, its vendors, admins); `views_now`: drawings
     made just now from the request's own frozen model (newer than its stored ones)."""
     client: httpx.AsyncClient = request.app.state.auth_http
+    task, trusted = await _seen_task(client, task_id, authorization, x_admin_token)
+    design = (task.get("spec") or {}).get("design") or {}
+    if views_now and design:
+        design["views"] = views_now
+    customer = await _customer(client, task.get("customer_id")) if trusted else None
+    inputs = await _order_inputs(client, request, task)
+    pdf, _ = await run_in_threadpool(lambda: _build(task, lang, inputs, customer, page_link(page, task_id)))
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="sha2ty-work-order-{str(task_id)[:8]}.pdf"',
+        "Cache-Control": "no-store",
+    })
+
+
+async def _seen_task(client: httpx.AsyncClient, task_id: UUID, authorization: str | None, x_admin_token: str | None) -> tuple[dict[str, Any], bool]:
+    """The request, for whoever may see it (else 404, not 403: it stays unseen), and whether the reader may see who
+    asked: the customer, admins, and the vendor whose offer was accepted."""
     admin = bool(x_admin_token and token_valid(x_admin_token, get_settings()))
     user_id = None if admin else await user_id_from_bearer(authorization, get_settings(), client)
     task = (await _rows(client, f"freelance_tasks?id=eq.{task_id}&select=*") or [None])[0]
@@ -141,12 +159,15 @@ async def _report(task_id: UUID, request: Request, lang: Literal["ar", "en"], au
     if not admin:
         vendor = (await _rows(client, f"vendors?id=eq.{user_id}&select=id,status") or [None])[0]
         if not may_see(task, user_id, vendor, bids):
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Request not found.")  # 404, not 403: it stays unseen
-    # The customer, admins, and the vendor whose offer was accepted see who asked (and may get the 3D file).
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Request not found.")
     trusted = admin or task.get("customer_id") == user_id or any(b.get("vendor_id") == user_id and b.get("status") == "accepted" for b in bids)
+    return task, trusted
+
+
+async def _order_inputs(client: httpx.AsyncClient, request: Request, task: dict[str, Any]) -> dict[str, Any]:
+    """What one model's work order is drawn from: its views, drawings, appearance picture, textures and the source
+    model's own materials (read once, however many times it is drawn)."""
     design = (task.get("spec") or {}).get("design") or {}
-    if views_now and design:
-        design["views"] = views_now
     meta = design.get("views") or {}
     work = meta.get("work_order") or {}
     images: dict[str, bytes] = {}
@@ -183,19 +204,18 @@ async def _report(task_id: UUID, request: Request, lang: Literal["ar", "en"], au
         image = await _picture(client, url)
         if image:
             textures[url] = image
-    customer = await _customer(client, task.get("customer_id")) if trusted else None
     model_materials = await _model_materials(client, (design.get("source") or {}).get("model_id"))
+    return {"views": views, "images": images, "appearance": picture, "appearance_ai": generated, "textures": textures, "model_materials": model_materials}
+
+
+def _build(task: dict[str, Any], lang: Literal["ar", "en"], inputs: dict[str, Any], customer: str | None, page_url: str | None, **more: Any) -> tuple[bytes, dict[str, Any]]:
+    """work_order.build on fetched inputs; 409 when the component drawings are missing (the browser makes them again)."""
     try:
-        pdf, _ = await run_in_threadpool(lambda: work_order.build(task, lang, views=views, images=images, appearance=picture, appearance_ai=generated, textures=textures,
-                                                                  customer=customer, page_url=page_link(page, task_id), model_materials=model_materials))
+        return work_order.build(task, lang, **inputs, customer=customer, page_url=page_url, **more)
     except work_order.MissingDrawings as exc:
         # The browser makes the drawings again from the request's saved model and sends them (ReportButton).
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "component_drawings_missing", "refs": list(exc.args[0]),
                                                        "message": "The component drawings of this request are incomplete."}) from exc
-    return Response(pdf, media_type="application/pdf", headers={
-        "Content-Disposition": f'attachment; filename="sha2ty-work-order-{str(task_id)[:8]}.pdf"',
-        "Cache-Control": "no-store",
-    })
 
 
 async def _model_materials(client: httpx.AsyncClient, model_id: str | None) -> dict[str, dict[str, Any]]:
@@ -233,3 +253,126 @@ async def _model_materials(client: httpx.AsyncClient, model_id: str | None) -> d
 
 LEGACY_VIEWS = 2  # older captures with numbered markers instead of dimensions are never shown
 LEGACY_TITLES = {"closed": {"ar": "المنظر المغلق", "en": "Closed view"}, "open": {"ar": "المنظر المفتوح", "en": "Opened view"}}
+
+
+# ---- room requests: one work order per piece, in one PDF -------------------------------------------------------
+
+def piece_item(p: dict[str, Any], saved: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A room's placed piece (floor_plans.items, camelCase) as a design's item, the same way the browser builds it
+    for the drawings (lib/designs/roomReport.ts): its file, its size in the room, its parts and the customer's
+    materials on them. `saved`: the customised design's own item (My designs) the piece was placed from: its
+    materials are the carpenter's (board, thickness, finish), not only the colours the planner keeps."""
+    names = p.get("partNames") or {}
+    doc = p.get("partDocument") or {"components": [{"id": k, "name": v, "editable": False} for k, v in names.items()]}
+    catalog = p.get("catalogSize") or {}
+    return {
+        "source": {"model_id": p.get("modelId"), "title": p.get("title") or "", "glb_url": p.get("glbUrl"),
+                   "width_m": catalog.get("width"), "height_m": catalog.get("height"), "depth_m": catalog.get("depth")},
+        "dimensions": {"width": p.get("width_m"), "height": p.get("height_m"), "depth": p.get("depth_m")},
+        "components": doc,
+        "material_edits": {**(p.get("materialEdits") or {}), **((saved or {}).get("material_edits") or {})},
+        "removed_parts": p.get("removedParts") or (saved or {}).get("removed_parts") or [],
+    }
+
+
+async def _saved_item(client: httpx.AsyncClient, p: dict[str, Any], owner: str | None) -> dict[str, Any] | None:
+    """The customised design version a piece was placed from, when the request's customer owns it (never someone
+    else's design); None for a catalogue piece or when it cannot be read (the planner's colours still go out)."""
+    design, number = p.get("designId"), p.get("designVersion")
+    if not owner or not design or not re.fullmatch(r"[0-9a-fA-F-]{36}", str(design)) or not isinstance(number, int):
+        return None
+    try:
+        mine = await _rows(client, f"designs?id=eq.{design}&owner_id=eq.{owner}&select=id")
+        rows = await _rows(client, f"design_versions?design_id=eq.{design}&number=eq.{number}&select=data") if mine else []
+    except HTTPException:
+        return None
+    return ((rows[0].get("data") or {}).get("item") if rows else None) or None
+
+
+# Not the carpenter's: lights (as the catalogue recognises them, lib/plan/categories.ts) and appliances.
+NOT_MADE = {"door", "lighting", "ceiling_light", "air_conditioner", "tv"}
+LIGHT_WORDS = re.compile(r"lamp|light|lantern|neon|chandelier|pendant|أباجورة|اباجورة|ابجورة|أباجوره|مصباح|لمبة|إضاءة|اضاءة|كشاف|فانوس|نيون|نجفة", re.I)
+
+
+def room_pieces(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The room's pieces a carpenter makes, identical ones together (same model, file, size and materials): each
+    {"ids": [instance ids], "item": the placed piece}. Doors, lights, appliances and pieces without a 3D file are
+    left out."""
+    groups: dict[str, dict[str, Any]] = {}
+    for p in items:
+        if p.get("category") in NOT_MADE or LIGHT_WORDS.search(str(p.get("title") or "")) or not p.get("glbUrl") or not p.get("instanceId"):
+            continue
+        key = json.dumps([p.get("modelId"), p.get("glbUrl"), p.get("width_m"), p.get("height_m"), p.get("depth_m"),
+                          p.get("materialEdits") or {}, p.get("removedParts") or []], sort_keys=True)
+        groups.setdefault(key, {"ids": [], "item": p})["ids"].append(p["instanceId"])
+    return list(groups.values())
+
+
+class RoomReportBody(BaseModel):
+    """Each piece's drawings, made in the browser from its file, keyed by one of its instance ids; the whole room's
+    picture (uploaded to Sha2ty first) for the room's page, when the browser could take one."""
+
+    views: dict[str, DesignViews]
+    room_url: str | None = None
+
+
+@router.post("/{task_id}/room-report")
+async def room_report(
+    task_id: UUID,
+    body: RoomReportBody,
+    request: Request,
+    lang: Annotated[Literal["ar", "en"], Query()] = "ar",
+    page: Annotated[str | None, Query(max_length=300)] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_admin_token: Annotated[str | None, Header()] = None,
+) -> Response:
+    """A room request's report: each piece's work order (its drawings, dimensions and materials, as a single model's
+    request has it), one after another in one PDF. The pieces come from the request's own floor plan, never from the
+    body; only their drawings do, checked like every request's."""
+    if len(body.views) > 60:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Too many pieces.")
+    for views in body.views.values():
+        check_views(views)
+    client: httpx.AsyncClient = request.app.state.auth_http
+    task, trusted = await _seen_task(client, task_id, authorization, x_admin_token)
+    plan = (await _rows(client, f"floor_plans?id=eq.{task['plan_id']}&select=items") or [None])[0] if task.get("plan_id") else None
+    pieces = room_pieces((plan or {}).get("items") or [])
+    if not pieces:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This request has no room pieces with a 3D file.")
+    missing = [p["ids"][0] for p in pieces if not any(i in body.views for i in p["ids"])]
+    if missing:
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "piece_drawings_missing", "ids": missing, "message": "The drawings of some pieces are missing."})
+    customer = await _customer(client, task.get("customer_id")) if trusted else None
+    orders = []
+    for piece in pieces:
+        views = next(body.views[i] for i in piece["ids"] if i in body.views)
+        item = piece_item(piece["item"], await _saved_item(client, piece["item"], task.get("customer_id")))
+        spec = spec_from_version({"id": piece["ids"][0], "title": item["source"]["title"]}, {"id": piece["ids"][0], "number": 1, "data": {"item": item}})
+        spec["design"]["views"] = views.model_dump()
+        one = {**task, "title": item["source"]["title"] or task.get("title"), "spec": {**spec, "quantity": len(piece["ids"])}}
+        orders.append((one, await _order_inputs(client, request, one)))
+    picture = await _picture(client, body.room_url) if body.room_url else None
+    rows = [{"title": o[0]["title"], "qty": o[0]["spec"]["quantity"], "size": o[0]["spec"]["design"].get("dimensions")} for o in orders]
+    room = {"task": task, "picture": picture, "rows": rows}
+    pdf = await run_in_threadpool(lambda: room_pdf(orders, lang, customer, page_link(page, task_id), room))
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="sha2ty-room-{str(task_id)[:8]}.pdf"',
+        "Cache-Control": "no-store",
+    })
+
+
+def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal["ar", "en"], customer: str | None, page_url: str | None, room: dict[str, Any] | None = None) -> bytes:
+    """The room's report in one PDF, one page a model (its assembly page with its sizes and materials), after a page
+    for the whole room when there is one (`room`: the request, the room's picture and its pieces' rows)."""
+    total = len(orders) + (1 if room else 0)
+    out = io.BytesIO()
+    canvas = Canvas(out, pagesize=work_order.PAGE, pageCompression=1)
+    canvas.setTitle(f"Sha2ty: {(room or {}).get('task', {}).get('title') or ''}")
+    canvas.setAuthor("Sha2ty")
+    if room:
+        work_order.draw_room_page(canvas, room["task"], lang, room.get("picture"), room["rows"], 1, total, customer)
+    for n, (task, inputs) in enumerate(orders, start=total - len(orders) + 1):
+        _build(task, lang, inputs, customer, page_url, canvas=canvas, pages=(n, total), one_page=True)
+    canvas.save()
+    return out.getvalue()
+
