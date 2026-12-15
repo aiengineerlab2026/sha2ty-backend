@@ -7,6 +7,7 @@ cookie set by the Next.js app, which forwards it as the X-Admin-Token header.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import hmac
 import time
@@ -16,7 +17,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.proposals import _spec as proposal_spec  # a proposal as the customer and vendor see it
 from app.core.config import Settings, get_settings
@@ -25,6 +26,7 @@ from app.domain.events import VendorStatusChanged
 from app.domain.vendor import VendorStatus
 from app.services import generator_setting, vision
 from app.services.auth import service_headers
+from app.services.cdn import file_prefixes
 from app.services.platform import ensure_platform_vendor, is_platform, platform_session
 
 logger = logging.getLogger(__name__)
@@ -110,9 +112,12 @@ async def list_models(request: Request) -> dict[str, object]:
     settings = get_settings()
     client: httpx.AsyncClient = request.app.state.auth_http
     base = settings.supabase_url.rstrip("/") + "/rest/v1"
-    # Columns both tables have (models has no thumbnail_url: a listing's picture is its source image).
+    # Columns both tables have (a listing's picture is its main image, else its source image).
     fields = "id,title,status,category,width_m,height_m,depth_m,source_image_url,glb_url,created_at"
-    listings = await client.get(f"{base}/models?select={fields},vendor_id,vendors(name,email,platform,status)&order=created_at.desc", headers=service_headers(settings))
+    own = "listed,price,thumbnail_url,vendor_id,model_variants(image_url),vendors(name,email,platform,status)"
+    listings = await client.get(f"{base}/models?select={fields},main_image_url,{own}&order=created_at.desc", headers=service_headers(settings))
+    if listings.status_code == 400 and "main_image_url" in listings.text:  # before model_main_image.sql
+        listings = await client.get(f"{base}/models?select={fields},{own}&order=created_at.desc", headers=service_headers(settings))
     if listings.status_code >= 400:
         logger.warning("Admin models list failed: %s %s", listings.status_code, listings.text[:300])
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not load the models.")
@@ -123,7 +128,9 @@ async def list_models(request: Request) -> dict[str, object]:
         vendor = m.pop("vendors", None) or {}
         account = users.get(str(m.get("vendor_id")), {})
         kind = "platform" if vendor.get("platform") else "vendor"
-        rows.append({**m, "thumbnail_url": None, "kind": kind, "owner": {"id": m.get("vendor_id"), "name": vendor.get("name") or account.get("name") or "", "email": vendor.get("email") or account.get("email") or "", "status": vendor.get("status")}})
+        variants = m.pop("model_variants", None) or [{}]
+        picture = m.get("main_image_url") or m.get("thumbnail_url") or variants[0].get("image_url")
+        rows.append({**m, "thumbnail_url": picture, "kind": kind, "owner": {"id": m.get("vendor_id"), "name": vendor.get("name") or account.get("name") or "", "email": vendor.get("email") or account.get("email") or "", "status": vendor.get("status")}})
     for m in private.json() if private.status_code < 400 else []:  # before user_models.sql: none
         account = users.get(str(m.get("owner_id")), {})
         rows.append({**{k: m.get(k) for k in fields.split(",")}, "thumbnail_url": m.get("thumbnail_url"), "kind": "customer", "owner": {"id": m.get("owner_id"), "name": account.get("name", ""), "email": account.get("email", ""), "status": None}})
@@ -353,6 +360,72 @@ async def put_vision(body: VisionBody, request: Request) -> dict[str, object]:
     except vision.VisionSettingError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
     return {"model": model}
+
+
+class ModelPatch(BaseModel):
+    """What an admin changes on a listing (Sha2ty's or a vendor's). Sizes in metres: 50 stops centimetres typed as metres."""
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    price: float | None = Field(default=None, ge=0, le=100_000_000)
+    width_m: float | None = Field(default=None, gt=0, le=50)
+    height_m: float | None = Field(default=None, gt=0, le=50)
+    depth_m: float | None = Field(default=None, gt=0, le=50)
+    listed: bool | None = None
+    main_image_url: str | None = Field(default=None, max_length=1000)
+
+
+@router.patch("/models/{model_id}", dependencies=[Depends(require_admin)])
+async def update_model(model_id: UUID, body: ModelPatch, request: Request) -> dict[str, object]:
+    """Admins edit any listing: Sha2ty's and vendors'. Customers' private models (user_models) are not listings."""
+    settings = get_settings()
+    client: httpx.AsyncClient = request.app.state.auth_http
+    # Sent fields only; a name and the visibility are never emptied.
+    row = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None or k not in ("title", "listed")}
+    if not row:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Nothing to change.")
+    image = row.get("main_image_url")
+    if image and (not image.startswith(file_prefixes(settings)) or ".." in image):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Upload the image to Sha2ty first.")
+    try:
+        response = await client.patch(
+            f"{settings.supabase_url.rstrip('/')}/rest/v1/models?id=eq.{model_id}&select=id,{','.join(row)}",
+            headers={**service_headers(settings), "Prefer": "return=representation"}, json=row,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not save the model.") from exc
+    if response.status_code >= 400:
+        if "main_image_url" in response.text:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Run backend/supabase/model_main_image.sql first.")
+        logger.warning("Admin model update failed: %s %s", response.status_code, response.text[:300])
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not save the model.")
+    if not response.json():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such model.")
+    return {"model": response.json()[0]}
+
+
+@router.delete("/models/{model_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)])
+async def delete_model(model_id: UUID, request: Request, force: bool = False) -> None:
+    """Admins delete any listing for good. One placed in saved rooms answers 409 first (force deletes it anyway: the
+    rooms keep their own link to the 3D file, which stays in storage)."""
+    settings = get_settings()
+    client: httpx.AsyncClient = request.app.state.auth_http
+    base = settings.supabase_url.rstrip("/") + "/rest/v1"
+    try:
+        if not force:
+            placed = quote(json.dumps([{"modelId": str(model_id)}]))
+            rooms = await client.get(f"{base}/floor_plans?items=cs.{placed}&select=id", headers=service_headers(settings))
+            if rooms.status_code >= 400:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not check where the model is used.")
+            if rooms.json():
+                raise HTTPException(status.HTTP_409_CONFLICT, f"This model is used in {len(rooms.json())} saved rooms.")
+        response = await client.delete(f"{base}/models?id=eq.{model_id}&select=id", headers={**service_headers(settings), "Prefer": "return=representation"})
+    except httpx.HTTPError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the model.") from exc
+    if response.status_code >= 400:
+        logger.warning("Admin model delete failed: %s %s", response.status_code, response.text[:300])
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the model.")
+    if not response.json():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such model.")
 
 
 @router.get("/models/{model_id}/diagnostics", dependencies=[Depends(require_admin)])

@@ -636,6 +636,37 @@ async def cancel_request(task_id: UUID, request: Request, user_id: User) -> None
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Only your own request can be deleted.")
 
 
+@router.post("/bids/{bid_id}/reject")
+async def reject_bid(bid_id: UUID, request: Request, user_id: User) -> dict[str, Any]:
+    """The customer turns down one vendor's offer; the request stays open for the others. (Accepting is the
+    database's accept_task_bid, which closes the rest.)"""
+    settings = get_settings()
+    base = f"{settings.supabase_url.rstrip('/')}/rest/v1"
+    client: httpx.AsyncClient = request.app.state.auth_http
+    try:
+        found = await client.get(f"{base}/task_bids?id=eq.{bid_id}&select=*", headers=service_headers(settings))
+        bid = (found.json() or [None])[0] if found.status_code < 400 else None
+        task = None
+        if bid:
+            owned = await client.get(f"{base}/freelance_tasks?id=eq.{bid['task_id']}&customer_id=eq.{user_id}&select=id,status", headers=service_headers(settings))
+            task = (owned.json() or [None])[0] if owned.status_code < 400 else None
+        if not bid or not task:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Offer not found.")
+        if task["status"] != "published":
+            raise HTTPException(status.HTTP_409_CONFLICT, "This offer was already answered or the request is closed.")
+        # Only while still submitted: an offer accepted or withdrawn meanwhile is left as it is.
+        done = await client.patch(
+            f"{base}/task_bids?id=eq.{bid_id}&status=eq.submitted", headers={**service_headers(settings), "Prefer": "return=representation"}, json={"status": "rejected"},
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not reject the offer.") from exc
+    if done.status_code >= 400:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not reject the offer.")
+    if not done.json():
+        raise HTTPException(status.HTTP_409_CONFLICT, "This offer was already answered or the request is closed.")
+    return done.json()[0]
+
+
 @router.get("/vendors/brands")
 async def vendor_brands(request: Request, ids: str = "") -> list[dict[str, Any]]:
     """Name and logo of approved vendors (customers cannot read the vendors table), e.g. for the fabrics and woods
@@ -682,7 +713,11 @@ async def vendor_profile(vendor_id: UUID, request: Request) -> dict[str, Any]:
     vendor = vendors[0] if vendors else None
     if vendor is None or vendor.get("status", "approved") != "approved":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Vendor not found.")
-    models = await rows(f"models?vendor_id=eq.{vendor_id}&status=eq.ready&select=id,title,glb_url,width_m,height_m,depth_m,price,price_unit,source_image_url,thumbnail_url&order=created_at.desc&limit=24")
+    models = await rows(f"models?vendor_id=eq.{vendor_id}&status=eq.ready&select=id,title,glb_url,width_m,height_m,depth_m,price,price_unit,source_image_url,thumbnail_url,main_image_url&order=created_at.desc&limit=24")
+    for m in models:
+        m["thumbnail_url"] = m.pop("main_image_url", None) or m.get("thumbnail_url")  # the vendor's pick first
+    if not models:  # before model_main_image.sql
+        models = await rows(f"models?vendor_id=eq.{vendor_id}&status=eq.ready&select=id,title,glb_url,width_m,height_m,depth_m,price,price_unit,source_image_url,thumbnail_url&order=created_at.desc&limit=24")
     if not models:  # before model_thumbnail.sql
         models = await rows(f"models?vendor_id=eq.{vendor_id}&status=eq.ready&select=id,title,glb_url,width_m,height_m,depth_m,price,price_unit,source_image_url&order=created_at.desc&limit=24")
     won = await rows(f"task_bids?vendor_id=eq.{vendor_id}&status=eq.accepted&select=price,days,task:freelance_tasks(id,title,status,spec,created_at)")

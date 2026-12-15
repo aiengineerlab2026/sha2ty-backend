@@ -82,7 +82,8 @@ async def other_item(request: Request, kind: str, item_id: str, user: str | None
         if not found or not found[0].get("thumbnail") or not (found[0].get("width_m") and found[0].get("height_m")):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "That item has no photo or size to match with.")
         m = found[0]
-        return {"url": m["thumbnail"], "size": (m["width_m"] * 100, m["height_m"] * 100, (m.get("depth_m") or 0) * 100 or None)}
+        return {"url": m.get("render_url") or m["thumbnail"],  # the model itself, not a styled main image
+                "size": (m["width_m"] * 100, m["height_m"] * 100, (m.get("depth_m") or 0) * 100 or None)}
     settings = get_settings()
     table = "carpets" if kind == "carpet" else "paints"
     response = await request.app.state.auth_http.get(
@@ -202,7 +203,7 @@ async def create_match(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "This model is not in the catalogue.")
     model = models[0]
     if snapshot is None:
-        photo_url = model.get("thumbnail")
+        photo_url = model.get("render_url") or model.get("thumbnail")  # the model itself, not a styled main image
         if not photo_url:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "This model has no photo to match against.")
         photo = await request.app.state.auth_http.get(photo_url)

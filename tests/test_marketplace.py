@@ -346,3 +346,18 @@ def test_a_custom_request_without_a_model_goes_to_every_vendor_with_its_brief(en
     glb = f"{FILES}/{ALICE}/abc.glb"
     assert client.post("/api/requests", json={**brief, "glb_url": glb}).status_code == 201
     assert fake.tables["freelance_tasks"][1]["spec"]["brief"]["glb_url"] == glb
+
+
+def test_only_the_customer_rejects_an_open_offer(env):
+    fake, client = env
+    task = client.post(f"/api/designs/{_bed(client)['id']}/request", json={"quantity": 1}).json()
+    bid = {"id": str(uuid.uuid4()), "task_id": task["id"], "vendor_id": VENDOR, "price": 25000, "days": 20, "status": "submitted"}
+    fake.tables["task_bids"].append(bid)
+    url = f"/api/bids/{bid['id']}/reject"
+    assert client.post(url, headers={"x-test-user": BOB}).status_code == 404
+    assert client.post(url, headers={"x-test-user": VENDOR}).status_code == 404 and bid["status"] == "submitted"
+    assert client.post(url).json()["status"] == "rejected"
+    assert next(t for t in fake.tables["freelance_tasks"] if t["id"] == task["id"])["status"] == "published"  # others may still win
+    assert client.post(url).status_code == 409  # answered once
+    bid["status"] = "accepted"
+    assert client.post(url).status_code == 409 and bid["status"] == "accepted"

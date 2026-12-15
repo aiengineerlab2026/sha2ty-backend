@@ -38,10 +38,16 @@ class FakeSupabase:
     @staticmethod
     def _match(row, filters):
         for key, cond in filters:
+            if key == "or":  # (a.not.is.null,b.not.is.null,…)
+                if not any(row.get(c.split(".")[0]) for c in cond[1:-1].split(",")):
+                    return False
+                continue
             op, _, value = cond.partition(".")
             if op == "eq" and str(row.get(key)) != value:
                 return False
             if op == "is" and value == "null" and row.get(key) is not None:
+                return False
+            if op == "not" and value == "is.false" and row.get(key) is False:
                 return False
             if op == "not" and value.startswith("in.(") and str(row.get(key)) in value[4:-1].split(","):
                 return False
@@ -79,7 +85,8 @@ class FakeSupabase:
             if "current:design_versions" in request.url.params.get("select", ""):  # embedded latest version
                 by_id = {v["id"]: v for v in self.tables["design_versions"]}
                 rows = [{**r, "current": by_id.get(r["current_version_id"])} for r in rows]
-            return httpx.Response(200, json=sorted(rows, key=lambda r: -r.get("number", 0)))
+            limit = request.url.params.get("limit")
+            return httpx.Response(200, json=sorted(rows, key=lambda r: -r.get("number", 0))[: int(limit) if limit else None])
         if request.method == "POST":
             row = {"id": str(uuid.uuid4()), "deleted_at": None, "version_count": 0, "current_version_id": None, "thumbnail_url": None,
                    "source_model_id": None, "plan_id": None, "created_at": "now", "updated_at": "now", **json.loads(request.content)}
@@ -333,14 +340,27 @@ def test_the_shop_leaves_out_listings_their_vendor_hid_but_a_link_to_one_still_o
     settings = Settings(supabase_url=SB, supabase_service_role_key=SecretStr("srv"))
     store = PlanStore(settings, httpx.AsyncClient(transport=httpx.MockTransport(fake)))
     # The fake reads the embedded vendor filter (vendors.status=eq.approved) as a column of the row.
-    fake.tables["models"][0].update({"furniture_type": "beds", "vendors.status": "approved", "vendors": {"id": VENDOR, "name": "Studio", "status": "approved"}})
-    fake.tables["models"].append({"id": str(uuid.UUID(int=12)), "title": "test", "vendor_id": VENDOR, "status": "ready", "listed": False, "vendors.status": "approved",
-                                  "glb_url": f"{FILES}/{VENDOR}/t.glb", "vendors": {"id": VENDOR, "name": "Studio", "status": "approved"}})
+    fake.tables["models"][0].update({"furniture_type": "beds", "source_image_url": "photo.webp", "vendors.status": "approved", "vendors": {"id": VENDOR, "name": "Studio", "status": "approved"}})
+    # First in the table, with a limit of 1 below: a hidden listing must not use up the page.
+    fake.tables["models"].insert(0, {"id": str(uuid.UUID(int=12)), "title": "test", "vendor_id": VENDOR, "status": "ready", "listed": False, "vendors.status": "approved",
+                                     "glb_url": f"{FILES}/{VENDOR}/t.glb", "vendors": {"id": VENDOR, "name": "Studio", "status": "approved"}})
     import asyncio
-    shop = asyncio.run(store.catalog())
+    shop = asyncio.run(store.catalog(limit=1))
     titles = [m["title"] for c in shop["companies"] for m in c["models"]]
     assert titles == ["Oslo bed"]
     assert shop["companies"][0]["models"][0]["furniture_type"] == "beds"
+    # A model with no picture at all is not listed (and does not use up the limit); one asked for by id still opens.
+    bare = {**fake.tables["models"][1], "id": str(uuid.UUID(int=13)), "title": "A no picture", "source_image_url": None}
+    fake.tables["models"].insert(0, bare)
+    assert [m["title"] for c in asyncio.run(store.catalog(limit=1))["companies"] for m in c["models"]] == ["Oslo bed"]
+    assert asyncio.run(store.catalog(model_id=bare["id"]))["count"] == 1
+    fake.tables["models"].remove(bare)
+    # The vendor's main image is the list picture; without one, the 3D model's render.
+    fake.tables["models"][1].update({"thumbnail_url": "render.webp"})
+    picture = lambda: asyncio.run(store.catalog())["companies"][0]["models"][0]
+    assert picture()["thumbnail"] == "render.webp"
+    fake.tables["models"][1].update({"main_image_url": "main.webp"})
+    assert picture()["thumbnail"] == "main.webp" and picture()["render_url"] == "render.webp"
     hidden = asyncio.run(store.catalog(model_id=str(uuid.UUID(int=12))))
     assert [m["title"] for c in hidden["companies"] for m in c["models"]] == ["test"]
 
