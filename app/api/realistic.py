@@ -21,7 +21,7 @@ from app.services.cdn import CdnError, file_prefixes
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["realistic-materials"])
 
-MAX_GLB = 60 * 1024 * 1024
+MAX_GLB = 200 * 1024 * 1024
 MAX_PHOTO = 8 * 1024 * 1024
 
 

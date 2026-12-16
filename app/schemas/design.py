@@ -46,6 +46,22 @@ class MaterialFinish(BaseModel):
     unit: MaterialUnit
 
 
+class PaintLayer(BaseModel):
+    """A paint over a part's board (frontend/lib/designs/materials.ts PaintLayer). Its sheen is the edit's roughness."""
+
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(max_length=64)
+    name: str = Field(max_length=200)
+    price: float | None = Field(default=None, ge=0)
+    unit: MaterialUnit
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    color_name: str | None = Field(default=None, max_length=80)  # with its RAL / NCS code
+    coverage_m2: float | None = Field(default=None, gt=0, le=100)
+    coats: int | None = Field(default=None, ge=1, le=5)
+    quantity: float | None = Field(default=None, ge=0)
+    total: float | None = Field(default=None, ge=0)
+
+
 class PartMaterial(BaseModel):
     """The fabric or wood chosen for a part, with its estimate (frontend/lib/designs/materials.ts PartMaterial)."""
 
@@ -59,6 +75,7 @@ class PartMaterial(BaseModel):
     unit: MaterialUnit
     sheet: tuple[float, float] | None = None
     finish: MaterialFinish | None = None
+    paint: PaintLayer | None = None  # over the board: what is seen
     # Paint: the palette colour, how far one kg / litre goes per coat, and the coats.
     color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
     color_name: str | None = Field(default=None, max_length=80)
