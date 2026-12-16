@@ -48,7 +48,12 @@ class Cdn:
             region_name=settings.r2_region,
             aws_access_key_id=settings.r2_access_key_id.get_secret_value(),
             aws_secret_access_key=settings.r2_secret_access_key.get_secret_value(),
-            config=Config(s3={"addressing_style": "path"}, signature_version="s3v4"),
+            config=Config(
+                s3={"addressing_style": "path"},
+                signature_version="s3v4",
+                connect_timeout=30,
+                read_timeout=300,  # a 200 MB GLB upload (POST /collections/{id}/glb)
+            ),
         )
 
     @property
