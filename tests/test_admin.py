@@ -1,4 +1,8 @@
+import json
+
+import httpx
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from app.api import admin
 from app.core.config import Settings
@@ -33,3 +37,31 @@ def test_vendor_signup_needs_company_and_location():
     client = TestClient(app)
     body = {"email": "a@b.co", "password": "abcdefg1", "kind": "vendor", "name": "", "location": ""}
     assert client.post("/api/vendor/register", json=body).status_code == 422
+
+
+def test_admin_adds_a_vendor_with_optional_payment(monkeypatch):
+    s = Settings(supabase_url="https://sb.test", supabase_service_role_key=SecretStr("srv"), admin_session_secret="s" * 32, admin_password=SecretStr("admin"))
+    monkeypatch.setattr(admin, "get_settings", lambda: s)
+    posted: list[object] = []
+
+    def db(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/admin/users"):
+            return httpx.Response(200, json={"id": "11111111-1111-1111-1111-111111111111"})
+        if path.endswith("/vendors") and request.method == "POST":
+            posted.append(json.loads(request.content))
+            return httpx.Response(201, json=[posted[-1]])
+        if path.endswith("/vendor_payment_methods"):
+            posted.append(json.loads(request.content))
+            return httpx.Response(201, json=[])
+        return httpx.Response(404, json={"message": path})
+
+    with TestClient(app) as client:
+        app.state.auth_http = httpx.AsyncClient(transport=httpx.MockTransport(db))
+        token = {"X-Admin-Token": admin.issue_token(s)[0]}
+        assert client.post("/api/admin/vendors", json={"name": "Oak", "location": "Cairo", "work_type": "spaceships"}, headers=token).status_code == 422
+        made = client.post("/api/admin/vendors", json={"name": "Oak Studio", "location": "Cairo", "description": "Dining sets", "work_type": "dining_room", "instapay": "01012345678"}, headers=token)
+        assert made.status_code == 201, made.text
+        assert made.json()["vendor"]["name"] == "Oak Studio" and made.json()["vendor"]["work_types"] == ["dining_room"]
+        assert posted[0]["bio"] == "Dining sets" and posted[0]["status"] == "approved"
+        assert posted[1]["kind"] == "instapay" and posted[1]["instapay_mobile"] == "01012345678"

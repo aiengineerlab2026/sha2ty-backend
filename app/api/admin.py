@@ -10,10 +10,13 @@ import hashlib
 import json
 import logging
 import hmac
+import re
+import secrets
 import time
+from dataclasses import replace
 from urllib.parse import quote
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -23,14 +26,24 @@ from app.api.proposals import _spec as proposal_spec  # a proposal as the custom
 from app.core.config import Settings, get_settings
 from app.core.events import bus
 from app.domain.events import VendorStatusChanged
-from app.domain.vendor import VendorStatus
+from app.domain.errors import DomainError
+from app.domain.vendor import Vendor, VendorStatus
 from app.services import generator_setting, vision
-from app.services.auth import service_headers
+from app.services.auth import create_confirmed_user, service_headers
 from app.services.cdn import file_prefixes
 from app.services.platform import ensure_platform_vendor, is_platform, platform_session
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+# Same ids as the catalogue and room collections (frontend lib/plan/categories.ts, lib/collections/api.ts).
+WORK_TYPES = (
+    "living_room", "salon", "bedroom", "dining_room", "kids_room", "office", "other",
+    "chairs", "sofas", "beds", "tables", "storage", "doors", "lighting",
+)
+_MOBILE = re.compile(r"^(\+20|0)1[0125][0-9]{8}$")
+_IPA = re.compile(r"^[a-z0-9._-]{2,64}@instapay$", re.I)
+_ACCOUNT = re.compile(r"^[0-9]{6,34}$")
 
 
 def _secret(settings: Settings) -> bytes:
@@ -91,6 +104,68 @@ async def list_vendors(request: Request) -> dict[str, object]:
     return {"vendors": response.json()}
 
 
+class CreateVendorBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    location: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    work_type: str = Field(default="", max_length=40)
+    instapay: str = Field(default="", max_length=80)
+    bank_account: str = Field(default="", max_length=34)
+
+
+def _payment_rows(vendor_id: str, name: str, instapay: str, bank_account: str) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    ipa = instapay.strip().lower()
+    if ipa:
+        if _IPA.match(ipa):
+            rows.append({"vendor_id": vendor_id, "kind": "instapay", "label": "InstaPay", "instapay_ipa": ipa, "is_preferred": True})
+        elif _MOBILE.match(ipa.replace(" ", "")):
+            rows.append({"vendor_id": vendor_id, "kind": "instapay", "label": "InstaPay", "instapay_mobile": ipa.replace(" ", ""), "is_preferred": not rows})
+        else:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "InstaPay needs an Egyptian mobile number (01…) or an address ending in @instapay.")
+    account = bank_account.strip().replace(" ", "")
+    if account:
+        if not _ACCOUNT.match(account):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "A bank account is 6 to 34 digits.")
+        rows.append({"vendor_id": vendor_id, "kind": "bank_transfer", "label": "Bank", "bank_name": "Bank", "account_holder": name[:120], "account_number": account, "is_preferred": not rows})
+    return rows
+
+
+@router.post("/vendors", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
+async def add_vendor(body: CreateVendorBody, request: Request) -> dict[str, object]:
+    """An admin-added studio: approved, with optional work type and payment details."""
+    settings = get_settings()
+    client: httpx.AsyncClient = request.app.state.auth_http
+    work_type = body.work_type.strip()
+    if work_type and work_type not in WORK_TYPES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown type of rooms or models.")
+    try:
+        profile = Vendor.register("", body.name, body.location)
+    except DomainError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    payments = _payment_rows("pending", profile.name, body.instapay, body.bank_account)  # validates before creating the account
+    email = f"vendor-{uuid4().hex[:12]}@studio.sha2ty.app"
+    user_id = await create_confirmed_user(email, secrets.token_urlsafe(24), {"role": "vendor", "name": profile.name, "location": profile.location}, settings, client)
+    row = {**replace(profile, id=user_id, email=email).row(), "bio": body.description.strip(), "status": "approved", "work_types": [work_type] if work_type else []}
+    headers = {**service_headers(settings), "Prefer": "return=representation"}
+    response = await client.post(_rest(settings), headers=headers, json=row)
+    if response.status_code == 400 and "work_types" in response.text:
+        row.pop("work_types", None)
+        response = await client.post(_rest(settings), headers=headers, json=row)
+    if response.status_code >= 400:
+        logger.warning("Admin could not create a vendor (%s): %s", response.status_code, response.text[:400])
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not create the vendor.")
+    if payments:
+        for pay in payments:
+            pay["vendor_id"] = user_id
+        await client.post(
+            f"{settings.supabase_url.rstrip('/')}/rest/v1/vendor_payment_methods",
+            headers={**service_headers(settings), "Prefer": "return=minimal"},
+            json=payments if len(payments) > 1 else payments[0],
+        )
+    return {"vendor": {"id": user_id, "name": profile.name, "location": profile.location, "bio": row.get("bio"), "work_types": [work_type] if work_type else []}}
+
+
 async def _users(settings, client: httpx.AsyncClient) -> dict[str, dict[str, str]]:
     """id → name and email of every account (Supabase Auth admin API, service key; up to 1000 per page)."""
     out: dict[str, dict[str, str]] = {}
@@ -144,18 +219,31 @@ async def list_tasks(request: Request) -> dict[str, object]:
     settings = get_settings()
     client: httpx.AsyncClient = request.app.state.auth_http
     base = settings.supabase_url.rstrip("/") + "/rest/v1"
+    fields = "id,title,status,audience,budget_max,created_at,customer_id,awarded_bid_id,task_bids(vendor_id,status,vendors(name))"
     response = await client.get(
-        f"{base}/freelance_tasks?select=id,title,status,audience,budget_max,created_at,customer_id,task_bids(count)&order=created_at.desc&limit=100",
+        f"{base}/freelance_tasks?select={fields}&order=created_at.desc&limit=100",
         headers=service_headers(settings),
     )
     if response.status_code >= 400:
+        response = await client.get(
+            f"{base}/freelance_tasks?select=id,title,status,audience,budget_max,created_at,customer_id,task_bids(count)&order=created_at.desc&limit=100",
+            headers=service_headers(settings),
+        )
+    if response.status_code >= 400:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not load the requests. Run supabase/tasks.sql.")
     users = await _users(settings, client)
-    return {"tasks": [
-        {**{k: v for k, v in t.items() if k != "task_bids"}, "offers": ((t.get("task_bids") or [{}])[0] or {}).get("count", 0),
-         "customer": users.get(str(t.get("customer_id")), {}).get("name") or users.get(str(t.get("customer_id")), {}).get("email") or ""}
-        for t in response.json()
-    ]}
+    tasks = []
+    for t in response.json():
+        bids = t.get("task_bids") or []
+        if bids and "count" in (bids[0] or {}) and "vendor_id" not in (bids[0] or {}):
+            applicants, offers = [], ((bids[0] or {}).get("count") or 0)
+        else:
+            applicants = [{"vendor_id": b.get("vendor_id"), "name": (b.get("vendors") or {}).get("name") or "", "status": b.get("status")} for b in bids]
+            offers = len(applicants)
+        customer = users.get(str(t.get("customer_id")), {})
+        tasks.append({**{k: v for k, v in t.items() if k != "task_bids"}, "offers": offers, "applicants": applicants,
+                      "customer": customer.get("name") or customer.get("email") or ""})
+    return {"tasks": tasks}
 
 
 async def _user(settings, client: httpx.AsyncClient, user_id: str | None) -> dict[str, str]:
