@@ -1936,6 +1936,12 @@ SAME_COLOUR = 5.5  # ΔE (CIE76) linking estimated finishes of one kind into one
 # a door row 2–5 apart is one paint, a plinth 6.7+ darker is its own)
 
 
+def _sheen(edit: dict[str, Any]) -> str | None:
+    """The sheen a paint was put on with: the edit's roughness (as frontend/lib/designs/viewParts.ts reads it)."""
+    r = edit.get("roughness")
+    return None if r is None else "gloss" if r < 0.3 else "satin" if r < 0.6 else "matte"
+
+
 def _lab(hexcolor: str) -> tuple[float, float, float]:
     h = hexcolor.lstrip("#")
     r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
@@ -1997,10 +2003,10 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
         if m.get("kind"):
             paint = m.get("paint") or {}
             key = repr((m.get("kind"), m.get("name"), m.get("wood_type"), m.get("thickness_mm"), (m.get("finish") or {}).get("name"), m.get("color_name"), edit.get("color"), edit.get("mapUrl"),
-                        paint.get("name"), paint.get("color")))
+                        paint.get("name"), paint.get("color"), _sheen(edit) if paint or m["kind"] == "paint" else None))
             g = next((x for x in groups if x["key"] == key), None)
             if not g:
-                g = {"key": key, "source": "chosen", "material": m, "kind": m["kind"], "color": _hex(edit.get("color")), "texture": edit.get("mapUrl"), "refs": []}
+                g = {"key": key, "source": "chosen", "material": m, "kind": m["kind"], "sheen": _sheen(edit), "color": _hex(edit.get("color")), "texture": edit.get("mapUrl"), "refs": []}
                 groups.append(g)
             return g
         rec = model.get(pid) or {}
@@ -2084,6 +2090,8 @@ def materials_of(design: dict[str, Any], schedule: list[dict[str, Any]], parts_c
                         facts.append((T["m_colour"], named(m.get("color_name"), g["color"] if swatch else None)))
                 if m.get("thickness_mm"):
                     g["thickness_mm"] = float(m["thickness_mm"])
+            if paint and g["sheen"]:
+                facts.append((T["m_sheen"], FINISH[g["sheen"]][0 if ar else 1]))
             if paint_hex:
                 g["color"] = paint_hex
             if paint:

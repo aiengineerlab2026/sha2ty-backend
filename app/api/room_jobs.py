@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/collections", tags=["collections"])
 
 MAX_PHOTO = 15 << 20
-MAX_GLB = 60 << 20
+MAX_GLB = 200 << 20
 PHOTO_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
 
@@ -449,7 +449,7 @@ async def add_glb(collection_id: UUID, request: Request, user_id: User, admin: A
     c = await _owned_collection(store, collection_id, user_id, admin)
     data = await file.read(MAX_GLB + 1)
     if len(data) > MAX_GLB or not data.startswith(b"glTF"):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Upload a .glb file (binary glTF) of at most 60 MB.")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Upload a .glb file (binary glTF) of at most 200 MB.")
     report = await run_in_threadpool(check_glb, data, "furniture")
     size = await run_in_threadpool(_glb_size, data)
     if size is None or min(size) <= 0:

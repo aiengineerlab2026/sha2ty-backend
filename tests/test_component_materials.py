@@ -159,3 +159,18 @@ def test_a_wide_drawing_keeps_its_size_and_the_materials_take_a_free_corner():
     for c in report["cards"]:
         px, py, pw, ph = c["panel"]
         assert not any(p.label.intersects(rect(px, py, px + pw, py + ph)) for p in c["placed"])
+
+
+def test_a_paint_over_a_board_is_accepted_and_its_sheen_separates_it():
+    """What the editor saves (the paint is a layer over the board, its sheen the roughness) passes the save's checks, and
+    one colour in two sheens is two materials for the carpenter."""
+    from app.schemas.design import MaterialEdit
+
+    edit = {"color": "#2F3E46", "metalness": 0, "material": {**PAINTED, "paint": {**PAINTED["paint"], "color_name": "Anthracite grey · RAL 7016", "coats": 2, "quantity": 0.4, "total": None}}}
+    saved = MaterialEdit(**{**edit, "roughness": 0.85}).model_dump(exclude_none=True)
+    assert saved["material"]["paint"]["color_name"] == "Anthracite grey · RAL 7016"
+    assert [wo._sheen({"roughness": r}) for r in (0.85, 0.45, 0.15, None)] == ["matte", "satin", "gloss", None]
+    two = [{"part_id": p, **edit, "roughness": r} for p, r in (("door_upper_left", 0.85), ("drawer_upper", 0.15))]
+    mats, _ = wo.materials_of({"materials": two}, CAPTURE["schedule"], {}, "en", {})
+    chosen = [g for g in mats if g["source"] == "chosen"]
+    assert sorted(v for g in chosen for k, v in g["facts"] if k == wo.L["en"]["m_sheen"]) == ["gloss", "matte"]
