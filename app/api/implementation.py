@@ -152,6 +152,49 @@ def _role(agreement: dict[str, Any], user_id: str) -> Literal["customer", "vendo
     raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the customer and the hired vendor can see this.")
 
 
+async def _involved_role(client: httpx.AsyncClient, task_id: UUID, user_id: str) -> Literal["customer", "vendor"]:
+    """Customer of the request, or a vendor who bid, chatted, is exclusive, or was hired — including before an agreement."""
+    rows = await _rows(client, f"freelance_tasks?id=eq.{task_id}&select=customer_id,exclusive_vendor_id")
+    if not rows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Request not found.")
+    task = rows[0]
+    if str(task["customer_id"]) == user_id:
+        return "customer"
+    if str(task.get("exclusive_vendor_id") or "") == user_id:
+        return "vendor"
+    hired = await _rows(client, f"task_agreements?task_id=eq.{task_id}&select=vendor_id")
+    if hired and str(hired[0]["vendor_id"]) == user_id:
+        return "vendor"
+    if await _rows(client, f"task_bids?task_id=eq.{task_id}&vendor_id=eq.{user_id}&select=id&limit=1"):
+        return "vendor"
+    if await _rows(client, f"task_messages?task_id=eq.{task_id}&vendor_id=eq.{user_id}&select=id&limit=1"):
+        return "vendor"
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the customer or a vendor on this request can raise a complaint.")
+
+
+async def _attach_complaint_thread(client: httpx.AsyncClient, request: Request, complaints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not complaints:
+        return complaints
+    ids = ",".join(str(c["id"]) for c in complaints)
+    responses = await _rows(client, f"task_complaint_responses?complaint_id=in.({ids})&select=*&order=created_at.asc")
+    response_ids = ",".join(str(r["id"]) for r in responses)
+    file_ids = ",".join(filter(None, [ids, response_ids]))
+    files = await _rows(client, f"task_files?linked_id=in.({file_ids})&select=id,uploader_role,filename,content_type,size_bytes,linked_type,linked_id,created_at") if file_ids else []
+    for f in files:
+        f["url"] = _link(request, str(f["id"]))
+    all_files = files
+    by_link: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for f in all_files:
+        if f.get("linked_type") and f.get("linked_id"):
+            by_link.setdefault((str(f["linked_type"]), str(f["linked_id"])), []).append(f)
+    for c in complaints:
+        c["responses"] = [r for r in responses if str(r["complaint_id"]) == str(c["id"])]
+        c["files"] = by_link.get(("complaint", str(c["id"])), [])
+        for r in c["responses"]:
+            r["files"] = by_link.get(("response", str(r["id"])), [])
+    return complaints
+
+
 def _link(request: Request, file_id: str) -> str:
     expires, signature = private_files.sign(file_id, get_settings())
     return f"/api/implementation-files/{file_id}?expires={expires}&signature={signature}"
@@ -205,7 +248,7 @@ async def upload(task_id: UUID, request: Request, user_id: User, file: Annotated
     """Evidence for a later action (a receipt, photos, a video, a PDF): checked by content, stored privately and owned
     by its uploader until an action attaches it."""
     client: httpx.AsyncClient = request.app.state.auth_http
-    role = _role(await _agreement(client, task_id), user_id)
+    role = await _involved_role(client, task_id, user_id)
     data = await file.read(READ_LIMIT)
     try:
         kind, name = private_files.check(data, file.filename)
@@ -251,9 +294,18 @@ async def download(file_id: UUID, expires: int, signature: str, request: Request
     return StreamingResponse(body.iter_chunks(1 << 20), media_type=meta["content_type"], headers=headers, background=BackgroundTask(body.close))
 
 
+@router.get("/tasks/{task_id}/complaints")
+async def list_task_complaints(task_id: UUID, request: Request, user_id: User) -> dict[str, Any]:
+    client: httpx.AsyncClient = request.app.state.auth_http
+    await _involved_role(client, task_id, user_id)
+    rows = await _rows(client, f"task_complaints?task_id=eq.{task_id}&select=*&order=created_at.desc")
+    return {"complaints": await _attach_complaint_thread(client, request, rows)}
+
+
 @router.post("/tasks/{task_id}/complaints", status_code=status.HTTP_201_CREATED)
 async def complain(task_id: UUID, body: ComplaintBody, request: Request, user_id: User) -> dict[str, Any]:
     client: httpx.AsyncClient = request.app.state.auth_http
+    await _involved_role(client, task_id, user_id)
     return await _rpc(client, "impl_complain", {"p_task": str(task_id), "p_actor": user_id, "p_category": body.category,
                                                  "p_description": body.description, "p_files": [str(f) for f in body.files], "p_key": body.key})
 
@@ -286,10 +338,10 @@ async def admin_respond(complaint_id: UUID, body: AdminResponseBody, request: Re
 
 @router.get("/admin/complaints", dependencies=[Depends(require_admin)])
 async def admin_complaints(request: Request) -> dict[str, Any]:
-    """Complaints still being handled (newest activity first), with their request's title."""
+    """Every complaint (newest activity first), with the request title, responses and attachments."""
     client: httpx.AsyncClient = request.app.state.auth_http
-    rows = await _rows(client, "task_complaints?status=in.(open,under_review,awaiting_response)&select=*,task:freelance_tasks(title)&order=updated_at.desc&limit=200")
-    return {"complaints": rows}
+    rows = await _rows(client, "task_complaints?select=*,task:freelance_tasks(title,status)&order=updated_at.desc&limit=200")
+    return {"complaints": await _attach_complaint_thread(client, request, rows)}
 
 
 @router.get("/admin/notifications", dependencies=[Depends(require_admin)])

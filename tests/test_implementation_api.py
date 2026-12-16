@@ -253,6 +253,19 @@ def test_complaints_and_the_admin(env):
     assert client.post(f"/api/tasks/{t}/implementation/actions", headers=as_(v), json={"action": "materials_ready"}).status_code == 200
 
 
+def test_complain_on_a_request_before_hire(env):
+    c, v, client, admin = env["customer"], env["vendor"], env["client"], env["admin"]
+    t = task(env["db"], c)
+    bid(env["db"], v, t)
+    opened = client.post(f"/api/tasks/{t}/complaints", headers=as_(c), json={"category": "other", "description": "Asked to pay outside Sha2ty."})
+    assert opened.status_code == 201
+    listed = client.get("/api/admin/complaints", headers=admin).json()["complaints"]
+    assert any(x["id"] == opened.json()["complaint"] and x["description"].startswith("Asked to pay") for x in listed)
+    mine = client.get(f"/api/tasks/{t}/complaints", headers=as_(c))
+    assert mine.status_code == 200 and any(x["id"] == opened.json()["complaint"] for x in mine.json()["complaints"])
+    assert client.post(f"/api/tasks/{t}/implementation/files", headers=as_(c), files={"file": ("shot.jpg", JPEG, "image/jpeg")}).status_code == 201
+
+
 def test_accepted_requests_cannot_be_deleted(env):
     client, t = env["client"], env["task"]
     gone = client.delete(f"/api/tasks/{t}", headers=as_(env["customer"]))

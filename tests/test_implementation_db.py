@@ -459,7 +459,8 @@ def test_two_confirmations_at_once_confirm_once(dbname, db, deal):
 # ---- complaints and the admin -------------------------------------------------------------------------------------
 
 def test_complaints_pausing_and_cancelling(db, deal):
-    t, c, v, stranger = deal["task"], deal["customer"], deal["vendor"], deal["other"]
+    t, c, v = deal["task"], deal["customer"], deal["vendor"]
+    stranger = user(db, vendor=True)
     complain = lambda who, **kw: run(db, None, "select public.impl_complain(%s, %s, %s, %s, %s::jsonb, null)",  # noqa: E731
                                      (t, who, kw.get("category", "delay"), kw.get("text", "The materials are three weeks late."), json.dumps(kw.get("files", []))),
                                      role="service_role")[0][0]
@@ -500,6 +501,22 @@ def test_complaints_pausing_and_cancelling(db, deal):
         run(db, None, "delete from public.task_complaints where task_id = %s", (t,), role="service_role")
     history = [r[0] for r in db.execute("select action from public.task_events where task_id = %s order by id", (t,)).fetchall()]
     assert {"complaint_opened", "complaint_response", "pause", "resume", "cancel"} <= set(history)
+
+
+def test_complain_before_a_vendor_is_hired(db):
+    c, v, stranger = user(db), user(db, vendor=True), user(db, vendor=True)
+    method(db, v)
+    t = task(db, c)
+    bid(db, v, t)
+    opened = run(db, None, "select public.impl_complain(%s, %s, 'other', %s, '[]'::jsonb, null)",
+                 (t, c, "The vendor asked for cash outside the platform."), role="service_role")[0][0]["complaint"]
+    assert db.execute("select milestone, raised_role from public.task_complaints where id = %s", (opened,)).fetchone() == (0, "customer")
+    vendor_opened = run(db, None, "select public.impl_complain(%s, %s, 'delay', %s, '[]'::jsonb, null)",
+                        (t, v, "The customer has not answered messages for a week."), role="service_role")[0][0]["complaint"]
+    assert db.execute("select raised_role from public.task_complaints where id = %s", (vendor_opened,)).fetchone()[0] == "vendor"
+    with pytest.raises(errors.InsufficientPrivilege):
+        run(db, None, "select public.impl_complain(%s, %s, 'other', %s, '[]'::jsonb, null)",
+            (t, stranger, "I am not part of this request."), role="service_role")
 
 
 def test_admin_settles_a_disputed_payment_and_what_is_owed(db, deal):
