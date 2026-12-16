@@ -150,6 +150,25 @@ def test_an_admin_builds_saves_and_publishes_a_collection_customers_see_and_copy
     assert client.get(f"/api/collections/{c['id']}", headers=_as(ALICE)).json()["my_copy"] == {"plan_id": plan["id"], "design_id": design["id"]}
 
 
+def test_publish_promotes_generated_pieces_missing_from_the_catalogue(env):
+    """A room generated from photos keeps the piece ids even if the catalogue row was never written (or was
+    later removed): publish writes unlisted ready models and accepts the room."""
+    fake, client = env
+    chair, table = str(uuid.UUID(int=41)), str(uuid.UUID(int=42))
+    c = client.post("/api/collections", json={"name": "Dining", "room_type": "dining_room", "width": 4, "depth": 4}, headers=_admin(VENDOR)).json()
+    _furnish(fake, c, [
+        _item("chair-1", modelId=chair, title="modern_dining_chair"),
+        _item("table", x=2.0, modelId=table, title="modern_dining_table"),
+        _item("chair-2", x=2.5, modelId=chair, title="modern_dining_chair"),
+    ])
+    assert client.post(f"/api/collections/{c['id']}/versions", json={"expected_version": 0}, headers=_admin(VENDOR)).status_code == 201
+    pub = client.post(f"/api/collections/{c['id']}/publish", json={}, headers=_admin(VENDOR))
+    assert pub.status_code == 200, pub.text
+    by_id = {m["id"]: m for m in fake.tables["models"]}
+    assert by_id[chair]["status"] == "ready" and by_id[chair]["listed"] is False and by_id[chair]["vendor_id"] == VENDOR
+    assert by_id[table]["title"] == "modern_dining_table" and by_id[table]["listed"] is False
+
+
 def test_customers_and_vendors_cannot_manage_collections(env):
     fake, client = env
     c = _published(fake, client)

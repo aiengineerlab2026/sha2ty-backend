@@ -32,6 +32,7 @@ from app.services.collection_store import CollectionStore
 from app.services.design_store import DesignStore
 from app.services.plan.geometry_builder import DEFAULT_THICKNESS, rectangular_room, room_extents
 from app.services.plan_store import PlanStore
+from app.services.platform import ensure_platform_vendor
 
 router = APIRouter(prefix="/api/collections", tags=["collections"])
 
@@ -181,9 +182,54 @@ async def save_version(collection_id: UUID, body: SaveCollectionVersionBody, use
     return {**updated, "version": version, "inventory": inventory(scene)}
 
 
+async def vendor_for_collection(store: CollectionStore, c: dict[str, Any], user_id: str, request: Request) -> str:
+    """Who owns catalogue rows for this room: the collection's vendor, else the signed-in vendor, else Sha2ty."""
+    if c.get("vendor_id"):
+        return str(c["vendor_id"])
+    if await store.vendor_status(user_id) == "approved":
+        return user_id
+    vendor = await ensure_platform_vendor(get_settings(), request.app.state.auth_http, request.app.state.cdn)
+    return str(vendor["id"])
+
+
+async def _ensure_catalogue(store: CollectionStore, c: dict[str, Any], scene: dict[str, Any], user_id: str, request: Request) -> None:
+    """Room pieces that already have a file but no ready catalogue row (generated as a private model, or the row
+    later removed) become unlisted ready models with the same ids, so publish can use the scene as saved."""
+    items = scene.get("items") or []
+    ids = sorted({str(i.get("modelId")) for i in items if i.get("modelId")})
+    found = {str(m["id"]): m for m in await store.models(ids)}
+    missing = [mid for mid in ids if found.get(mid) is None or found[mid].get("status") != "ready"]
+    if not missing:
+        return
+    private = {str(m["id"]): m for m in await store.user_models(missing)}
+    vendor_id = await vendor_for_collection(store, c, user_id, request)
+    first = {}
+    for i in items:
+        mid = str(i.get("modelId") or "")
+        if mid and mid not in first:
+            first[mid] = i
+    for mid in missing:
+        i, src = first.get(mid) or {}, private.get(mid) or {}
+        glb = i.get("glbUrl") or src.get("glb_url")
+        if not glb:
+            continue
+        category = i.get("category") if i.get("category") in ("furniture", "lighting") else (src.get("category") if src.get("category") in ("furniture", "lighting") else "furniture")
+        row = {
+            "id": mid, "vendor_id": vendor_id, "title": str(i.get("title") or src.get("title") or "Furniture")[:200],
+            "width_m": i.get("width_m") or src.get("width_m"), "height_m": i.get("height_m") or src.get("height_m"),
+            "depth_m": i.get("depth_m") or src.get("depth_m"), "glb_url": glb, "source_glb_url": src.get("source_glb_url"),
+            "status": "ready", "source": src.get("source") if src.get("source") in ("photo", "upload", "none") else "upload",
+            "category": category, "components": src.get("components"),
+        }
+        try:
+            await store.insert_unlisted_model({k: v for k, v in row.items() if v is not None})
+        except HTTPException:
+            continue
+
+
 async def _publishable(store: CollectionStore, c: dict[str, Any], scene: dict[str, Any], admin: bool) -> list[str]:
-    """A public collection shows only catalogue furniture a vendor may sell together: ready listings of this vendor or
-    the platform (admins: any ready listing). Customised pieces and private uploads stay private."""
+    """A public collection shows only catalogue furniture a vendor may sell together: ready models of this vendor or
+    the platform (admins: any ready model, listed or not). Customised pieces stay private."""
     items = scene.get("items") or []
     errors = [f"“{i.get('title') or i.get('instanceId')}” is a customised piece: public collections use catalogue models." for i in items if i.get("designId")]
     ids = sorted({str(i.get("modelId")) for i in items if i.get("modelId")})
@@ -199,7 +245,7 @@ async def _publishable(store: CollectionStore, c: dict[str, Any], scene: dict[st
 
 
 @router.post("/{collection_id}/publish")
-async def publish(collection_id: UUID, body: PublishBody, user_id: MaybeUser, admin: Admin, store: Store) -> dict[str, Any]:
+async def publish(collection_id: UUID, body: PublishBody, request: Request, user_id: MaybeUser, admin: Admin, store: Store) -> dict[str, Any]:
     c = await _managed(store, collection_id, admin)
     if body.visibility == "private":
         return await store.update(collection_id, {"visibility": "private", "status": "draft"})
@@ -208,6 +254,9 @@ async def publish(collection_id: UUID, body: PublishBody, user_id: MaybeUser, ad
     scene = (await store.version(c["current_version_id"]))["scene"]
     if not scene.get("items"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Add furniture before publishing.")
+    await _ensure_catalogue(store, c, scene, user_id or str(c["owner_id"]), request)
+    if not c.get("vendor_id"):
+        c = await store.update(collection_id, {"vendor_id": await vendor_for_collection(store, c, user_id or str(c["owner_id"]), request)})
     errors = await _publishable(store, c, scene, admin)
     if errors:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, " ".join(errors[:5]))

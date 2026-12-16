@@ -77,9 +77,16 @@ def room(env, monkeypatch):  # noqa: F811
     async def platform(*_):
         return False
 
+    PLATFORM = str(__import__("uuid").UUID(int=99))
+    fake.tables["vendors"].append({"id": PLATFORM, "status": "approved", "platform": True})
+
+    async def sha2ty(*_):
+        return {"id": PLATFORM, "platform": True}
+
     monkeypatch.setattr(jobs.generator_setting, "current", provider)
     monkeypatch.setattr(jobs, "generation_usage", usage)
     monkeypatch.setattr(jobs, "is_platform", platform)
+    monkeypatch.setattr("app.api.collections.ensure_platform_vendor", sha2ty)
     # The single-photo pipeline at its HTTP edge: the sofa takes a task, the pouf is ready at once, the side table fails.
     calls = {"generate": [], "polls": 0}
 
@@ -133,7 +140,7 @@ def test_a_room_photo_becomes_reviewed_generated_and_placed_furniture(room):
     assert placed["room-pouf"]["modelId"] == placed["room-pouf_2"]["modelId"]
     assert placed["room-sofa"]["width_m"] == 2.6 and placed["room-sofa"]["measurement"] == "estimated"
     assert plan["geometry"]["extents"]["width"] == 5  # the room as reviewed
-    assert len([m for m in fake.tables["user_models"] if m["owner_id"] == ALICE]) == 3
+    assert len([m for m in fake.tables["models"] if m.get("source") == "photo" and m.get("listed") is False]) == 3
     # The failed side table alone is retried: nothing else is generated again.
     before = list(calls["generate"])
     retried = client.post(f"/api/collections/jobs/{job['id']}/items/{by['side']['id']}/retry", headers=_as(ALICE)).json()
