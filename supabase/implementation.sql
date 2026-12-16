@@ -277,8 +277,8 @@ create table if not exists public.task_delivery_records (
 
 create table if not exists public.task_complaints (
   id uuid primary key default gen_random_uuid(),
-  task_id uuid not null references public.task_workflows (task_id) on delete restrict,
-  milestone smallint not null check (milestone between 1 and 4),
+  task_id uuid not null references public.freelance_tasks (id) on delete restrict,
+  milestone smallint not null check (milestone between 0 and 4),
   category text not null check (category in ('payment', 'materials', 'delay', 'quality', 'delivery', 'other')),
   description text not null check (char_length(description) between 10 and 4000),
   raised_by uuid not null,
@@ -289,6 +289,12 @@ create table if not exists public.task_complaints (
 );
 create index if not exists task_complaints_task on public.task_complaints (task_id, created_at);
 create index if not exists task_complaints_status on public.task_complaints (status, created_at);
+-- Existing databases created complaints only after an agreement (FK to task_workflows, milestone 1–4).
+alter table public.task_complaints drop constraint if exists task_complaints_task_id_fkey;
+alter table public.task_complaints add constraint task_complaints_task_id_fkey
+  foreign key (task_id) references public.freelance_tasks (id) on delete restrict;
+alter table public.task_complaints drop constraint if exists task_complaints_milestone_check;
+alter table public.task_complaints add constraint task_complaints_milestone_check check (milestone between 0 and 4);
 
 create table if not exists public.task_complaint_responses (
   id uuid primary key default gen_random_uuid(),
@@ -381,6 +387,21 @@ create or replace function public.impl_party(task uuid) returns boolean
     select exists (select 1 from public.task_agreements a where a.task_id = task and auth.uid() in (a.customer_id, a.vendor_id)) $$;
 grant execute on function public.impl_party(uuid) to authenticated;
 
+-- The customer, a bidding or chatting vendor, the exclusive vendor, or the hired vendor: they may raise and read
+-- complaints at any request step, including before an agreement exists.
+create or replace function public.impl_involved(task uuid) returns boolean
+  language sql stable security definer set search_path = public as $$
+    select exists (
+      select 1 from public.freelance_tasks t where t.id = task and (
+        t.customer_id = auth.uid()
+        or t.exclusive_vendor_id = auth.uid()
+        or exists (select 1 from public.task_agreements a where a.task_id = t.id and auth.uid() in (a.customer_id, a.vendor_id))
+        or exists (select 1 from public.task_bids b where b.task_id = t.id and b.vendor_id = auth.uid())
+        or exists (select 1 from public.task_messages m where m.task_id = t.id and m.vendor_id = auth.uid())
+      )
+    ) $$;
+grant execute on function public.impl_involved(uuid) to authenticated;
+
 do $$
 declare t text;
 begin
@@ -401,7 +422,16 @@ revoke all on public.task_complaint_responses from anon, authenticated;
 grant select on public.task_complaint_responses to authenticated;
 drop policy if exists task_complaint_responses_party on public.task_complaint_responses;
 create policy task_complaint_responses_party on public.task_complaint_responses for select to authenticated
-  using (exists (select 1 from public.task_complaints c where c.id = complaint_id and public.impl_party(c.task_id)));
+  using (exists (select 1 from public.task_complaints c where c.id = complaint_id and public.impl_involved(c.task_id)));
+drop policy if exists task_complaints_party on public.task_complaints;
+create policy task_complaints_party on public.task_complaints for select to authenticated using (public.impl_involved(task_id));
+drop policy if exists task_files_party on public.task_files;
+create policy task_files_party on public.task_files for select to authenticated
+  using (
+    public.impl_party(task_id)
+    or uploaded_by = auth.uid()
+    or (linked_type in ('complaint', 'response') and public.impl_involved(task_id))
+  );
 
 alter table public.user_notifications enable row level security;
 revoke all on public.user_notifications from anon, authenticated;
@@ -917,34 +947,49 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------------------------------------------------
--- 7. Complaints. Either party opens one at any milestone; both answer with evidence; the admin reviews, asks for a
---    response, resolves or closes it, and may pause, resume or cancel the workflow (impl_act).
+-- 7. Complaints. The customer or a vendor on the request (a bid, a chat, the exclusive vendor, or the hired vendor)
+--    opens one at any step; both answer with evidence; the admin reviews, asks for a response, resolves or closes it,
+--    and may pause, resume or cancel the workflow (impl_act) when there is an agreement.
 -- ---------------------------------------------------------------------------------------------------------------
 create or replace function public.impl_complain(p_task uuid, p_actor uuid, p_category text, p_description text, p_files jsonb default '[]'::jsonb, p_key text default null)
   returns jsonb language plpgsql security definer set search_path = public as $$
 #variable_conflict use_variable
 declare
+  t public.freelance_tasks;
   a public.task_agreements;
   w public.task_workflows;
   role text;
   v_id uuid;
   done jsonb;
+  other uuid;
+  n smallint;
 begin
+  select * into t from public.freelance_tasks where id = p_task for update;
+  if t.id is null then raise exception 'Request not found.' using errcode = 'P0002'; end if;
   select * into a from public.task_agreements where task_id = p_task;
-  if a.task_id is null then raise exception 'This request has no implementation agreement.' using errcode = 'P0002'; end if;
-  select * into w from public.task_workflows where task_id = p_task for update;
+  select * into w from public.task_workflows where task_id = p_task;
   if p_key is not null then
     select k.result into done from public.task_action_keys k where k.task_id = p_task and k.key = p_key;
     if done is not null then return done; end if;
   end if;
-  role := case p_actor when a.customer_id then 'customer' when a.vendor_id then 'vendor' end;
-  if role is null then raise exception 'Only the customer or the hired vendor can raise a complaint.' using errcode = '42501'; end if;
+  role := case
+    when p_actor = t.customer_id then 'customer'
+    when a.vendor_id is not null and p_actor = a.vendor_id then 'vendor'
+    when t.exclusive_vendor_id is not null and p_actor = t.exclusive_vendor_id then 'vendor'
+    when exists (select 1 from public.task_bids b where b.task_id = p_task and b.vendor_id = p_actor) then 'vendor'
+    when exists (select 1 from public.task_messages m where m.task_id = p_task and m.vendor_id = p_actor) then 'vendor'
+  end;
+  if role is null then raise exception 'Only the customer or a vendor on this request can raise a complaint.' using errcode = '42501'; end if;
+  n := coalesce(w.milestone, 0);
   insert into public.task_complaints (task_id, milestone, category, description, raised_by, raised_role)
-  values (p_task, w.milestone, p_category, btrim(p_description), p_actor, role) returning task_complaints.id into v_id;
+  values (p_task, n, p_category, btrim(p_description), p_actor, role) returning task_complaints.id into v_id;
   perform public.impl_link_files(p_task, p_actor, role, p_files, 'complaint', v_id);
-  perform public.impl_log(p_task, p_actor, role, 'complaint_opened', w.milestone, jsonb_build_object('complaint', v_id, 'category', p_category));
+  perform public.impl_log(p_task, p_actor, role, 'complaint_opened', nullif(n, 0), jsonb_build_object('complaint', v_id, 'category', p_category));
   perform public.impl_notify(p_task, null, 'complaint_opened', jsonb_build_object('complaint', v_id, 'category', p_category, 'by', role));
-  perform public.impl_notify(p_task, case role when 'customer' then a.vendor_id else a.customer_id end, 'complaint_opened', jsonb_build_object('complaint', v_id, 'category', p_category));
+  other := case when role = 'customer' then coalesce(a.vendor_id, t.exclusive_vendor_id) else t.customer_id end;
+  if other is not null then
+    perform public.impl_notify(p_task, other, 'complaint_opened', jsonb_build_object('complaint', v_id, 'category', p_category));
+  end if;
   if p_key is not null then insert into public.task_action_keys (task_id, key, action, result) values (p_task, p_key, 'complain', jsonb_build_object('complaint', v_id)); end if;
   return jsonb_build_object('complaint', v_id);
 end $$;
@@ -954,15 +999,25 @@ create or replace function public.impl_respond(p_complaint uuid, p_actor uuid, p
 #variable_conflict use_variable
 declare
   c public.task_complaints;
+  t public.freelance_tasks;
   a public.task_agreements;
   role text;
   v_id uuid;
   next text;
+  vendor uuid;
 begin
   select * into c from public.task_complaints where task_complaints.id = p_complaint for update;
   if c.id is null then raise exception 'Complaint not found.' using errcode = 'P0002'; end if;
+  select * into t from public.freelance_tasks where id = c.task_id;
   select * into a from public.task_agreements where task_id = c.task_id;
-  role := case when p_role = 'admin' then 'admin' when p_actor = a.customer_id then 'customer' when p_actor = a.vendor_id then 'vendor' end;
+  vendor := coalesce(a.vendor_id, t.exclusive_vendor_id, case when c.raised_role = 'vendor' then c.raised_by end);
+  role := case
+    when p_role = 'admin' then 'admin'
+    when p_actor = t.customer_id then 'customer'
+    when vendor is not null and p_actor = vendor then 'vendor'
+    when exists (select 1 from public.task_bids b where b.task_id = c.task_id and b.vendor_id = p_actor) then 'vendor'
+    when exists (select 1 from public.task_messages m where m.task_id = c.task_id and m.vendor_id = p_actor) then 'vendor'
+  end;
   if role is null or (p_role not in ('admin', 'party') and p_role <> role) then raise exception 'Only the parties and an admin can answer this complaint.' using errcode = '42501'; end if;
   if c.status = 'closed' then raise exception 'This complaint is closed.' using errcode = 'P0001'; end if;
   if p_status is not null and role <> 'admin' then raise exception 'Only an admin changes a complaint''s status.' using errcode = '42501'; end if;
@@ -976,10 +1031,10 @@ begin
   perform public.impl_link_files(c.task_id, p_actor, role, p_files, 'response', v_id);
   if next is not null then update public.task_complaints set status = next, updated_at = now() where task_complaints.id = c.id;
   else update public.task_complaints set updated_at = now() where task_complaints.id = c.id; end if;
-  perform public.impl_log(c.task_id, case when role = 'admin' then null else p_actor end, role, 'complaint_response', c.milestone,
+  perform public.impl_log(c.task_id, case when role = 'admin' then null else p_actor end, role, 'complaint_response', nullif(c.milestone, 0),
     jsonb_strip_nulls(jsonb_build_object('complaint', c.id, 'status', next)));
-  if role <> 'customer' then perform public.impl_notify(c.task_id, a.customer_id, 'complaint_updated', jsonb_build_object('complaint', c.id, 'status', coalesce(next, c.status))); end if;
-  if role <> 'vendor' then perform public.impl_notify(c.task_id, a.vendor_id, 'complaint_updated', jsonb_build_object('complaint', c.id, 'status', coalesce(next, c.status))); end if;
+  if role <> 'customer' then perform public.impl_notify(c.task_id, t.customer_id, 'complaint_updated', jsonb_build_object('complaint', c.id, 'status', coalesce(next, c.status))); end if;
+  if role <> 'vendor' and vendor is not null then perform public.impl_notify(c.task_id, vendor, 'complaint_updated', jsonb_build_object('complaint', c.id, 'status', coalesce(next, c.status))); end if;
   if role <> 'admin' then perform public.impl_notify(c.task_id, null, 'complaint_updated', jsonb_build_object('complaint', c.id, 'by', role)); end if;
   return jsonb_build_object('response', v_id, 'status', coalesce(next, c.status));
 end $$;
