@@ -9,7 +9,7 @@
   and its task, called inside this app with the user's own credentials: the same quota, cache, modular split,
   carpenter model and checks), at most `concurrency` at a time. Items are stored, so a refresh or a later visit picks
   up where it was (each poll of /advance moves the job on); a failed item is retried alone; cancelling stops the rest.
-- Each finished piece is saved as the user's model (a vendor's: an unlisted catalogue model) and placed in the
+- Each finished piece is saved as an unlisted catalogue model (the collection's vendor, or Sha2ty) and placed in the
   collection's room at its estimated place, marked estimated; the user then edits and saves the room as usual.
 - A GLB file: checked (readable, sized, its parts) before it is accepted, then placed the same way.
 
@@ -32,7 +32,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.api.collections import Admin, Plans, Store, User
+from app.api.collections import Admin, Plans, Store, User, vendor_for_collection
 from app.core.config import get_settings
 from app.services import generator_setting, private_files, room_scene, vision
 from app.services.cdn import CdnError
@@ -331,8 +331,8 @@ async def _poll(request: Request, store, job: dict[str, Any], item: dict[str, An
 
 
 async def _finish(request: Request, store, job: dict[str, Any], item: dict[str, Any], scene: room_scene.RoomScene, result: dict[str, Any]) -> None:
-    """The piece's model saved as the user's own (a vendor's: an unlisted catalogue model, publishable in its
-    collections), then every instance of it placed in the collection's room at its estimated place."""
+    """The piece saved as an unlisted catalogue model (publishable with the collection), then every instance of it
+    placed in the collection's room at its estimated place."""
     first = next(o for o in scene.objects if o.id == item["object_id"])
     details = result.get("details") or {}
     analysis = (job.get("analysis") or {})
@@ -346,15 +346,10 @@ async def _finish(request: Request, store, job: dict[str, Any], item: dict[str, 
     common = {"title": title[:200], "width_m": first.width_m, "height_m": first.height_m, "depth_m": first.depth_m, "glb_url": result["glb_url"],
               "source_glb_url": result.get("source_glb_url"), "components": result.get("components"), "status": "ready",
               "category": first.category if first.category != "decor" else "furniture"}
-    vendor = await store.vendor_status(user_id)
     try:
-        if vendor == "approved":
-            try:
-                row = await store.insert_model("models", {**common, "vendor_id": user_id, "source": "photo", "listed": False})
-            except HTTPException:
-                row = await store.insert_model("models", {**common, "vendor_id": user_id, "source": "photo"})  # before models_listing.sql
-        else:
-            row = await store.insert_model("user_models", {**common, "owner_id": user_id})
+        c = await store.get(UUID(str(job["collection_id"])))
+        vendor_id = await vendor_for_collection(store, c, user_id, request)
+        row = await store.insert_unlisted_model({**common, "vendor_id": vendor_id, "source": "photo"})
     except HTTPException as exc:
         await store.update_item(item["id"], {"status": "failed", "error": f"The model was made but could not be saved: {exc.detail}"})
         return
@@ -471,13 +466,8 @@ async def add_glb(collection_id: UUID, request: Request, user_id: User, admin: A
     common = {"title": name[:200], "width_m": round(w, 3), "height_m": round(h, 3), "depth_m": round(d, 3), "glb_url": url, "status": "ready",
               "category": category if category in ("furniture", "lighting") else "furniture",
               "components": {"validation": report, "modular": report.get("parts", 0) > 1, "uploaded": True}}
-    if await store.vendor_status(user_id) == "approved":
-        try:
-            row = await store.insert_model("models", {**common, "vendor_id": user_id, "source": "upload", "listed": False})
-        except HTTPException:
-            row = await store.insert_model("models", {**common, "vendor_id": user_id, "source": "upload"})
-    else:
-        row = await store.insert_model("user_models", {**common, "owner_id": user_id})
+    vendor_id = await vendor_for_collection(store, c, user_id, request)
+    row = await store.insert_unlisted_model({**common, "vendor_id": vendor_id, "source": "upload"})
     plan = await plan_store.get_plan(str(c["plan_id"]), user_id) if c.get("plan_id") and place else None
     if plan is not None:
         ext = (plan.get("geometry") or {}).get("extents") or {}

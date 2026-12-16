@@ -99,6 +99,22 @@ class CollectionStore:
             return []
         return await self._call("GET", f"models?id=in.({','.join(ids)})&select=id,vendor_id,status,glb_url,vendors(platform)", "check the furniture")
 
+    async def user_models(self, ids: list[str]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        return await self._call(
+            "GET",
+            f"user_models?id=in.({','.join(ids)})&select=id,title,status,glb_url,source_glb_url,width_m,height_m,depth_m,category,source,components",
+            "check private furniture",
+        )
+
+    async def insert_unlisted_model(self, row: dict[str, Any]) -> dict[str, Any]:
+        """A collection piece: ready in the catalogue but not a shop listing (publishable with the room)."""
+        try:
+            return await self.insert_model("models", {**row, "listed": False})
+        except HTTPException:
+            return await self.insert_model("models", {k: v for k, v in row.items() if k != "listed"})
+
     # ---- customers' copies (supabase/room_collection_copies.sql): one per user and collection ----
 
     async def copy(self, user_id: str, collection_id: UUID) -> dict[str, Any] | None:
