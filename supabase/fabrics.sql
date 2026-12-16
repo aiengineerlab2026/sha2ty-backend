@@ -49,6 +49,8 @@ alter table public.fabrics add column if not exists sheet_w_m numeric check (she
 alter table public.fabrics add column if not exists sheet_h_m numeric check (sheet_h_m > 0);
 alter table public.fabrics add column if not exists normal_url text;
 alter table public.fabrics add column if not exists roughness numeric check (roughness between 0 and 1);
+-- Shop URL for a catalogue fabric (admin custom fabrics customers pick before uploading their own).
+alter table public.fabrics add column if not exists product_url text check (product_url is null or product_url ~* '^https?://');
 alter table public.fabrics drop constraint if exists fabrics_wood_check;
 alter table public.fabrics add constraint fabrics_wood_check check (kind <> 'wood' or wood_type is not null);
 
