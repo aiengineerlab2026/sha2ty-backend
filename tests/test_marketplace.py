@@ -186,16 +186,15 @@ def test_a_sha2ty_model_gets_an_open_request(env):
 def test_a_copy_keeps_the_original_vendor_and_a_suspended_vendor_is_not_bypassed(env):
     fake, client = env
     bed = _bed(client)
-    copy = client.post(f"/api/designs/{bed['id']}/duplicate", json={}).json()
-    source = copy["current"]["data"]["item"]["source"]
+    source = bed["current"]["data"]["item"]["source"]
     assert source["vendor_id"] == VENDOR and source["source_type"] == "vendor"
     # A save cannot change the origin either (the source is not part of what a save sends).
     sneaky = {"item": {"dimensions": {"width": 2, "height": 1, "depth": 2}, "source": {"model_id": SHA2TY_MODEL, "title": "x", "glb_url": "u", "source_type": "platform"}}}
-    assert client.post(f"/api/designs/{copy['id']}/versions", json=sneaky).status_code == 422
+    assert client.post(f"/api/designs/{bed['id']}/versions", json=sneaky).status_code == 422
 
     fake.tables["vendors"][0]["status"] = "rejected"
-    assert client.get(f"/api/designs/{copy['id']}/request-target").json()["available"] is False
-    refused = client.post(f"/api/designs/{copy['id']}/request", json={})
+    assert client.get(f"/api/designs/{bed['id']}/request-target").json()["available"] is False
+    refused = client.post(f"/api/designs/{bed['id']}/request", json={})
     assert refused.status_code == 409 and "Oslo Studio" in refused.json()["detail"]
     assert fake.tables["freelance_tasks"] == []  # not published to anyone else
 
@@ -260,6 +259,8 @@ def test_a_customers_own_model_is_customised_and_open_to_every_vendor(env):
     source = chair["current"]["data"]["item"]["source"]
     assert source["source_type"] == "user" and source["model_id"] == MY_MODEL and chair["title"] == "Grandma's chair"
     assert chair["current"]["data"]["item"]["dimensions"] == {"width": 0.5, "height": 0.9, "depth": 0.55}
+    again = client.post("/api/designs/from-user-model", json={"user_model_id": MY_MODEL}).json()
+    assert again["id"] == chair["id"]  # one design per private model
     # Resized like any customised model, then requested: open to every vendor (no one owns the model).
     version = client.post(f"/api/designs/{chair['id']}/versions", json={"item": {"dimensions": {"width": 0.6, "height": 0.9, "depth": 0.55}}, "note": "wider"})
     assert version.status_code == 201

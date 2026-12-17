@@ -160,11 +160,8 @@ def test_older_item_versions_are_gone_and_duplicate_is_independent(env):
     client.post(f"/api/designs/{made['id']}/versions", json={"item": {"dimensions": {"width": 2.2, "height": 1, "depth": 2}}, "note": "v2"})
     assert client.post(f"/api/designs/{made['id']}/restore", json={"number": 1}).status_code == 404  # replaced by the save
 
-    copy = client.post(f"/api/designs/{made['id']}/duplicate", json={}).json()
-    assert copy["id"] != made["id"] and copy["title"] == "My bed (copy)" and copy["version_count"] == 1
-    assert copy["current"]["data"]["item"]["dimensions"]["width"] == 2.2
-    client.post(f"/api/designs/{copy['id']}/versions", json={"item": {"dimensions": {"width": 3, "height": 1, "depth": 2}}})
-    assert client.get(f"/api/designs/{made['id']}").json()["current"]["data"]["item"]["dimensions"]["width"] == 2.2  # the original did not move
+    refused = client.post(f"/api/designs/{made['id']}/duplicate", json={})
+    assert refused.status_code == 409 and "My models" in refused.json()["detail"]
 
 
 def test_room_and_apartment_designs_snapshot_the_plan(env):
@@ -212,6 +209,14 @@ def test_other_users_cannot_read_write_or_borrow(env):
     plan = {"id": str(uuid.uuid4()), "owner_id": ALICE, "name": "P", "geometry": {}, "items": []}
     fake.tables["floor_plans"].append(plan)
     assert client.post("/api/designs/from-plan", json={"plan_id": plan["id"]}, headers=_as(BOB)).status_code == 404
+
+
+def test_carpenter_report_is_only_the_owners_saved_item(env):
+    fake, client = env
+    made = client.post("/api/designs/from-model", json={"model_id": MODEL}).json()
+    body = {"views": {"closed_url": f"{FILES}/{ALICE}/a.png", "open_url": f"{FILES}/{ALICE}/b.png"}}
+    assert client.post(f"/api/designs/{made['id']}/report", json={}).status_code == 422
+    assert client.post(f"/api/designs/{made['id']}/report", json=body, headers=_as(BOB)).status_code == 404
 
 
 def test_delete_is_soft_and_ids_are_validated(env):

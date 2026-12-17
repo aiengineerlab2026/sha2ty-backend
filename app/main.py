@@ -19,7 +19,7 @@ from app.api.marketplace import router as marketplace_router
 from app.api.implementation import router as implementation_router
 from app.api.proposals import router as proposals_router
 from app.api.realistic import router as realistic_router
-from app.api.reports import router as reports_router
+from app.api.reports import design_report_router, router as reports_router
 from app.api.match import router as match_router
 from app.api.plans import router as plans_router
 from app.api.sb_proxy import router as sb_router
@@ -124,6 +124,7 @@ app.include_router(implementation_router)
 app.include_router(proposals_router)
 app.include_router(realistic_router)
 app.include_router(reports_router)
+app.include_router(design_report_router)
 app.include_router(textures_router)
 
 

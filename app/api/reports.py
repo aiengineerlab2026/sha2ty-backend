@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from reportlab.pdfgen.canvas import Canvas
 
 from app.api.admin import token_valid
+from app.api.designs import Designs, User
 from app.api.marketplace import DesignViews, check_views, spec_from_version
 from app.core.config import get_settings
 
@@ -31,6 +32,7 @@ from app.services.auth import service_headers, user_id_from_bearer
 from app.services.cdn import file_prefixes
 
 router = APIRouter(prefix="/api/tasks", tags=["requests"])
+design_report_router = APIRouter(prefix="/api/designs", tags=["designs"])
 MAX_PICTURE = 24 * 1024 * 1024  # the parts sheet of a model with many parts is the largest picture
 
 
@@ -433,3 +435,41 @@ def room_pdf(orders: list[tuple[dict[str, Any], dict[str, Any]]], lang: Literal[
                 log.append(report)
     canvas.save()
     return out.getvalue()
+
+
+@design_report_router.post("/{design_id}/report")
+async def design_report(
+    design_id: UUID,
+    body: ReportBody,
+    request: Request,
+    user_id: User,
+    store: Designs,
+    lang: Annotated[Literal["ar", "en"], Query()] = "ar",
+) -> Response:
+    """The carpenter work order for a saved customised model, without publishing a request."""
+    design = await store.get_design(design_id, user_id)
+    if design.get("kind") != "item":
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Reports are for a furniture model, not a room.")
+    if not design.get("current_version_id"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Save the design first.")
+    check_views(body.views)
+    version = await store.version(design_id, version_id=design["current_version_id"])
+    spec = spec_from_version(design, version)
+    spec["design"]["views"] = body.views.model_dump()
+    spec["quantity"] = 1
+    task = {
+        "id": str(design_id),
+        "title": design.get("title") or spec["design"].get("title") or "",
+        "customer_id": user_id,
+        "description": "",
+        "status": "draft",
+        "spec": spec,
+    }
+    client: httpx.AsyncClient = request.app.state.auth_http
+    customer = await _customer(client, user_id)
+    inputs = await _order_inputs(client, request, task)
+    pdf, _ = await run_in_threadpool(lambda: _build(task, lang, inputs, customer, None))
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="sha2ty-carpenter-{str(design_id)[:8]}.pdf"',
+        "Cache-Control": "no-store",
+    })

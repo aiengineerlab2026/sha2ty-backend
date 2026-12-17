@@ -72,6 +72,15 @@ class DesignStore:
         )
         return rows[0] if rows else None
 
+    async def by_user_model(self, owner: str, user_model_id: UUID) -> dict[str, Any] | None:
+        """The owner's design of one of their private models (source_model_id is a catalogue FK, so this reads the
+        latest version's source). Newest first among leftovers from before uniqueness."""
+        for d in await self.library(owner, 100, 0):
+            src = (((d.get("current") or {}).get("data") or {}).get("item") or {}).get("source") or {}
+            if str(src.get("model_id")) == str(user_model_id):
+                return d
+        return None
+
     async def by_token(self, owner: str, token: UUID) -> dict[str, Any] | None:
         rows = await self._call("GET", f"designs?owner_id=eq.{owner}&client_token=eq.{token}&deleted_at=is.null&select={LIST_FIELDS}", "load the design")
         return rows[0] if rows else None

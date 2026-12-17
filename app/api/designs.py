@@ -163,12 +163,13 @@ async def list_designs(
 
 
 def unique_per_model(designs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One design per catalogue model (newest first, so the newest stays): duplicates made before the rule are hidden.
-    ponytail: per page; a duplicate on another page still shows, a DB unique index once old duplicates are merged."""
+    """One design per source model (catalogue or the customer's own): newest first. Leftovers from before uniqueness
+    are hidden. ponytail: per page; a DB unique index once old duplicates are merged."""
     seen: set[str] = set()
     out = []
     for d in designs:
-        key = d.get("source_model_id")
+        src = (((d.get("current") or {}).get("data") or {}).get("item") or {}).get("source") or {}
+        key = str(d.get("source_model_id") or src.get("model_id") or "")
         if key and key in seen:
             continue
         if key:
@@ -310,6 +311,9 @@ async def from_user_model(body: FromUserModelBody, user_id: User, store: Designs
         components=PartDocument.model_validate(model["components"]) if isinstance(model.get("components"), dict) else None,
     )
     data = validated({"schema": "sha2ty.design/1", "kind": "item", "item": with_scale(item.model_dump(mode="json", exclude_none=True))})
+    existing = await store.by_user_model(user_id, body.user_model_id)
+    if existing:
+        return await _full(store, existing)
     return await _create(
         store, user_id,
         # source_model_id stays empty: it references catalogue listings, and this model is not one.
@@ -402,6 +406,8 @@ async def duplicate_design(design_id: UUID, body: DuplicateBody, user_id: User, 
     """A new design whose first version is a copy of this one's (current or chosen) version. Room and apartment
     copies get their own working plan, so editing one never changes the other."""
     design = await store.get_design(design_id, user_id)
+    if design["kind"] == "item":
+        raise HTTPException(status.HTTP_409_CONFLICT, "You already have this model in My models. Open it instead of making a copy.")
     old = await store.version(design_id, body.number) if body.number else await store.version(design_id, version_id=design["current_version_id"])
     data = validated(old["data"])
     row: dict[str, Any] = {"kind": design["kind"], "title": body.title.strip() or f"{design['title']} (copy)"[:200],
